@@ -1,0 +1,442 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <title>基石 1：純 WebGPU + WGSL 光線追蹤微體素引擎 (PoC)</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #0a0c10; font-family: monospace; color: #00ffcc; }
+    canvas { display: block; width: 100vw; height: 100vh; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    #hud { position: fixed; top: 12px; left: 12px; pointer-events: none; background: rgba(0,0,0,0.65); padding: 10px 14px; border: 1px solid rgba(0,255,204,0.3); border-radius: 4px; line-height: 1.5; font-size: 13px; }
+    #error { display: none; position: fixed; inset: 0; background: #1a0505; color: #ff6666; padding: 40px; font-size: 16px; }
+  </style>
+</head>
+<body>
+  <canvas id="gpu-canvas"></canvas>
+  <div id="hud">
+    <div>[WebGPU + WGSL 零依賴光線追蹤微體素]</div>
+    <div>操作：左鍵拖曳旋轉 | 滾輪縮放</div>
+    <div id="stats">初始化 GPU 中...</div>
+  </div>
+  <div id="error"></div>
+
+<script>
+// ============================================================================
+// 1. WGSL 著色器：全螢幕三角形 + 3D DDA 體素光線追蹤 + 陰影光線
+// ============================================================================
+const WGSL_SHADER = /* wgsl */`
+struct Uniforms {
+  resolution : vec2f,
+  time       : f32,
+  pad0       : f32,
+  camPos     : vec3f,
+  pad1       : f32,
+  camRight   : vec3f,
+  pad2       : f32,
+  camUp      : vec3f,
+  pad3       : f32,
+  camFwd     : vec3f,
+  gridSize   : f32,
+};
+
+@group(0) @binding(0) var<uniform> u : Uniforms;
+@group(0) @binding(1) var<storage, read> voxels : array<u32>;
+
+struct VSOut {
+  @builtin(position) pos : vec4f,
+};
+
+// 無頂點緩衝區：用 3 個頂點索引生出覆蓋全螢幕的超大三角形
+@vertex
+fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
+  var pos = array<vec2f, 3>(
+    vec2f(-1.0, -1.0),
+    vec2f( 3.0, -1.0),
+    vec2f(-1.0,  3.0)
+  );
+  var out : VSOut;
+  out.pos = vec4f(pos[vid], 0.0, 1.0);
+  return out;
+}
+
+// 讀取體素資料 (0 = 空氣, 1 = 草地, 2 = 泥土, 3 = 岩石, 4 = 水, 5 = 樹幹, 6 = 樹葉)
+fn getVoxel(p : vec3i, s : i32) -> u32 {
+  if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= s || p.y >= s || p.z >= s) {
+    return 0u;
+  }
+  return voxels[p.x + p.y * s + p.z * s * s];
+}
+
+fn getVoxelColor(id : u32) -> vec3f {
+  switch (id) {
+    case 1u: { return vec3f(0.24, 0.68, 0.28); } // 草地
+    case 2u: { return vec3f(0.46, 0.30, 0.18); } // 泥土
+    case 3u: { return vec3f(0.42, 0.44, 0.48); } // 岩石
+    case 4u: { return vec3f(0.12, 0.48, 0.85); } // 水
+    case 5u: { return vec3f(0.35, 0.22, 0.12); } // 樹幹
+    case 6u: { return vec3f(0.18, 0.55, 0.22); } // 樹葉
+    default: { return vec3f(1.0, 0.0, 1.0); }
+  }
+}
+
+// 光線與體素包圍盒 (AABB) 相交測試
+fn intersectBox(ro : vec3f, rd : vec3f, bmin : vec3f, bmax : vec3f) -> vec2f {
+  let invD = 1.0 / rd;
+  let t0 = (bmin - ro) * invD;
+  let t1 = (bmax - ro) * invD;
+  let tmin = min(t0, t1);
+  let tmax = max(t0, t1);
+  let near = max(max(tmin.x, tmin.y), tmin.z);
+  let far  = min(min(tmax.x, tmax.y), tmax.z);
+  return vec2f(near, far);
+}
+
+struct Hit {
+  found  : bool,
+  id     : u32,
+  normal : vec3f,
+  pos    : vec3f,
+  dist   : f32,
+};
+
+// 核心：Amanatides & Woo 3D DDA 體素光線步進
+fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
+  var hit : Hit;
+  hit.found = false;
+
+  let s = i32(u.gridSize);
+  let box = intersectBox(ro, rd, vec3f(0.0), vec3f(u.gridSize));
+  if (box.y < max(box.x, 0.0)) {
+    return hit;
+  }
+
+  let tStart = max(box.x, 0.0) + 0.0001;
+  let startPos = ro + rd * tStart;
+
+  var mapPos = vec3i(floor(clamp(startPos, vec3f(0.0), vec3f(u.gridSize - 0.001))));
+  let stepDir = vec3i(sign(rd));
+  let deltaDist = abs(1.0 / max(abs(rd), vec3f(1e-6)));
+
+  var sideDist = vec3f(
+    select((mapPos.x + 1.0 - startPos.x), (startPos.x - f32(mapPos.x)), rd.x < 0.0),
+    select((mapPos.y + 1.0 - startPos.y), (startPos.y - f32(mapPos.y)), rd.y < 0.0),
+    select((mapPos.z + 1.0 - startPos.z), (startPos.z - f32(mapPos.z)), rd.z < 0.0)
+  ) * deltaDist;
+
+  var mask = vec3f(0.0);
+  var t = tStart;
+
+  for (var i = 0; i < maxSteps; i++) {
+    if (mapPos.x < 0 || mapPos.y < 0 || mapPos.z < 0 ||
+        mapPos.x >= s || mapPos.y >= s || mapPos.z >= s) {
+      break;
+    }
+
+    let id = getVoxel(mapPos, s);
+    if (id != 0u) {
+      hit.found = true;
+      hit.id = id;
+      hit.dist = t;
+      hit.pos = ro + rd * t;
+      // 計算命中面法線
+      if (i == 0) {
+        let center = vec3f(u.gridSize) * 0.5;
+        let rel = (startPos - center) / center;
+        let a = abs(rel);
+        if (a.x > a.y && a.x > a.z) { hit.normal = vec3f(sign(rel.x), 0.0, 0.0); }
+        else if (a.y > a.z)         { hit.normal = vec3f(0.0, sign(rel.y), 0.0); }
+        else                        { hit.normal = vec3f(0.0, 0.0, sign(rel.z)); }
+      } else {
+        hit.normal = -vec3f(stepDir) * mask;
+      }
+      return hit;
+    }
+
+    // 選擇下一個最近的面進行步進
+    if (sideDist.x < sideDist.y) {
+      if (sideDist.x < sideDist.z) {
+        t = tStart + sideDist.x;
+        sideDist.x += deltaDist.x;
+        mapPos.x += stepDir.x;
+        mask = vec3f(1.0, 0.0, 0.0);
+      } else {
+        t = tStart + sideDist.z;
+        sideDist.z += deltaDist.z;
+        mapPos.z += stepDir.z;
+        mask = vec3f(0.0, 0.0, 1.0);
+      }
+    } else {
+      if (sideDist.y < sideDist.z) {
+        t = tStart + sideDist.y;
+        sideDist.y += deltaDist.y;
+        mapPos.y += stepDir.y;
+        mask = vec3f(0.0, 1.0, 0.0);
+      } else {
+        t = tStart + sideDist.z;
+        sideDist.z += deltaDist.z;
+        mapPos.z += stepDir.z;
+        mask = vec3f(0.0, 0.0, 1.0);
+      }
+    }
+  }
+  return hit;
+}
+
+@fragment
+fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
+  let uv = (fragCoord.xy / u.resolution) * 2.0 - 1.0;
+  let aspect = u.resolution.x / u.resolution.y;
+  let sx = uv.x * aspect;
+  let sy = -uv.y; // WebGPU 螢幕座標 Y 軸朝下
+
+  let rd = normalize(u.camFwd + sx * u.camRight * 0.65 + sy * u.camUp * 0.65);
+  let ro = u.camPos;
+
+  // 天空漸層
+  let sunDir = normalize(vec3f(0.65, 0.85, 0.45));
+  let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  var color = mix(vec3f(0.05, 0.07, 0.12), vec3f(0.18, 0.35, 0.62), skyT);
+  color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
+
+  // 追蹤主光線
+  let hit = traceVoxels(ro, rd, 128);
+  if (hit.found) {
+    let albedo = getVoxelColor(hit.id);
+
+    // 追蹤陰影光線 (Shadow Ray)
+    let shadowHit = traceVoxels(hit.pos + hit.normal * 0.02, sunDir, 64);
+    let shadow = select(1.0, 0.25, shadowHit.found);
+
+    // 漫反射 + 簡易環境光遮蔽
+    let ndl = max(dot(hit.normal, sunDir), 0.0);
+    let hemi = hit.normal.y * 0.25 + 0.75; // 模擬天光
+    let diff = ndl * shadow;
+
+    // 水面高光
+    var spec = 0.0;
+    if (hit.id == 4u) {
+      let halfV = normalize(sunDir - rd);
+      spec = pow(max(dot(hit.normal, halfV), 0.0), 32.0) * 0.8 * shadow;
+    }
+
+    // 體素微邊緣感
+    let f = fract(hit.pos);
+    let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
+    let edgeAO = smoothstep(0.0, 0.06, edge) * 0.15 + 0.85;
+
+    color = albedo * (diff * 0.9 + hemi * 0.32) * edgeAO + vec3f(spec);
+  }
+
+  // ACES 近似色調映射 + Gamma 校正
+  color = color / (color + vec3f(1.0));
+  color = pow(color, vec3f(1.0 / 2.2));
+  return vec4f(color, 1.0);
+}
+`;
+
+// ============================================================================
+// 2. 純數學 3D 向量工具 (零依賴)
+// ============================================================================
+const vec3 = {
+  sub: (a, b) => [a[0]-b[0], a[1]-b[1], a[2]-b[2]],
+  cross: (a, b) => [a[1]*b[2]-a[2]*b[1], a[2]*b[0]-a[0]*b[2], a[0]*b[1]-a[1]*b[0]],
+  norm: (v) => {
+    const l = Math.hypot(v[0], v[1], v[2]) || 1;
+    return [v[0]/l, v[1]/l, v[2]/l];
+  }
+};
+
+// ============================================================================
+// 3. 程序化生成 32x32x32 微體素生態島
+// ============================================================================
+const GRID_SIZE = 32;
+function generateVoxels() {
+  const data = new Uint32Array(GRID_SIZE * GRID_SIZE * GRID_SIZE);
+  const set = (x, y, z, v) => {
+    if (x >= 0 && y >= 0 && z >= 0 && x < GRID_SIZE && y < GRID_SIZE && z < GRID_SIZE) {
+      data[x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE] = v;
+    }
+  };
+
+  for (let x = 0; x < GRID_SIZE; x++) {
+    for (let z = 0; z < GRID_SIZE; z++) {
+      const dx = (x - 16) / 16;
+      const dz = (z - 16) / 16;
+      const dist = Math.hypot(dx, dz);
+      // 簡易地形高度場
+      let h = Math.floor(
+        10 + Math.sin(x * 0.35) * 3.5 + Math.cos(z * 0.35) * 3.5 - dist * 4.5
+      );
+      h = Math.max(2, Math.min(22, h));
+
+      for (let y = 0; y <= h; y++) {
+        if (y === h && h >= 8) set(x, y, z, 1);      // 草地
+        else if (y > h - 3)    set(x, y, z, 2);      // 泥土
+        else                   set(x, y, z, 3);      // 岩石
+      }
+      // 填水到高度 7
+      for (let y = h + 1; y <= 7; y++) {
+        set(x, y, z, 4);
+      }
+    }
+  }
+
+  // 種兩棵體素樹
+  const trees = [[12, 14], [21, 18]];
+  for (const [tx, tz] of trees) {
+    let ty = GRID_SIZE - 1;
+    while (ty > 0 && data[tx + ty * GRID_SIZE + tz * GRID_SIZE * GRID_SIZE] === 0) ty--;
+    if (ty >= 8) {
+      for (let i = 1; i <= 5; i++) set(tx, ty + i, tz, 5); // 樹幹
+      for (let lx = -2; lx <= 2; lx++) {
+        for (let ly = 0; ly <= 2; ly++) {
+          for (let lz = -2; lz <= 2; lz++) {
+            if (Math.abs(lx) + Math.abs(ly) + Math.abs(lz) <= 3) {
+              set(tx + lx, ty + 5 + ly, tz + lz, 6); // 樹葉
+            }
+          }
+        }
+      }
+    }
+  }
+  return data;
+}
+
+// ============================================================================
+// 4. 原生 WebGPU 初始化與渲染迴圈
+// ============================================================================
+async function init() {
+  const errEl = document.getElementById('error');
+  const statsEl = document.getElementById('stats');
+  const canvas = document.getElementById('gpu-canvas');
+
+  if (!navigator.gpu) {
+    errEl.style.display = 'block';
+    errEl.textContent = '錯誤：您的瀏覽器不支援 WebGPU。請使用最新版的 Chrome / Edge / Arc 瀏覽器開啟。';
+    return;
+  }
+
+  const adapter = await navigator.gpu.requestAdapter();
+  if (!adapter) {
+    errEl.style.display = 'block';
+    errEl.textContent = '錯誤：找不到可用的 GPU Adapter。';
+    return;
+  }
+  const device = await adapter.requestDevice();
+  const context = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    canvas.width = Math.floor(window.innerWidth * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    context.configure({ device, format, alphaMode: 'opaque' });
+  }
+  resize();
+  window.addEventListener('resize', resize);
+
+  // 建立體素 Storage Buffer 並上傳至 GPU
+  const voxelData = generateVoxels();
+  const voxelBuffer = device.createBuffer({
+    size: voxelData.byteLength,
+    usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+  });
+  device.queue.writeBuffer(voxelBuffer, 0, voxelData);
+
+  // 建立 Uniform Buffer (對齊 16 bytes，總共 80 bytes = 20 floats)
+  const uniformBuffer = device.createBuffer({
+    size: 80,
+    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+  });
+
+  // 編譯 WGSL 著色器與建立渲染管線
+  const shaderModule = device.createShaderModule({ code: WGSL_SHADER });
+  const pipeline = device.createRenderPipeline({
+    layout: 'auto',
+    vertex: { module: shaderModule, entryPoint: 'vs_main' },
+    fragment: { module: shaderModule, entryPoint: 'fs_main', targets: [{ format }] },
+    primitive: { topology: 'triangle-list' },
+  });
+
+  const bindGroup = device.createBindGroup({
+    layout: pipeline.getBindGroupLayout(0),
+    entries: [
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 1, resource: { buffer: voxelBuffer } },
+    ],
+  });
+
+  // 相機軌道控制
+  let yaw = 0.7, pitch = 0.5, dist = 54;
+  let dragging = false, lastX = 0, lastY = 0;
+
+  canvas.addEventListener('pointerdown', e => { dragging = true; lastX = e.clientX; lastY = e.clientY; });
+  window.addEventListener('pointerup', () => dragging = false);
+  window.addEventListener('pointermove', e => {
+    if (!dragging) return;
+    yaw -= (e.clientX - lastX) * 0.006;
+    pitch = Math.max(-1.4, Math.min(1.4, pitch + (e.clientY - lastY) * 0.006));
+    lastX = e.clientX; lastY = e.clientY;
+  });
+  canvas.addEventListener('wheel', e => {
+    dist = Math.max(12, Math.min(120, dist + e.deltaY * 0.05));
+  }, { passive: true });
+
+  const uniformData = new Float32Array(20);
+  let frames = 0, lastTime = performance.now(), fps = 0;
+
+  function frame(now) {
+    frames++;
+    if (now - lastTime >= 500) {
+      fps = Math.round(frames * 1000 / (now - lastTime));
+      frames = 0; lastTime = now;
+      statsEl.textContent = `FPS: ${fps} | 解析度: ${canvas.width}x${canvas.height} | 體素量: ${GRID_SIZE}³ (${voxelData.length.toLocaleString()})`;
+    }
+
+    // 計算相機矩陣向量
+    const target = [GRID_SIZE * 0.5, GRID_SIZE * 0.32, GRID_SIZE * 0.5];
+    const camPos = [
+      target[0] + Math.cos(pitch) * Math.sin(yaw) * dist,
+      target[1] + Math.sin(pitch) * dist,
+      target[2] + Math.cos(pitch) * Math.cos(yaw) * dist
+    ];
+    const camFwd = vec3.norm(vec3.sub(target, camPos));
+    const camRight = vec3.norm(vec3.cross(camFwd, [0, 1, 0]));
+    const camUp = vec3.cross(camRight, camFwd);
+
+    // 寫入 Uniform Buffer (嚴格遵循 WGSL 16-byte 對齊)
+    uniformData[0] = canvas.width;
+    uniformData[1] = canvas.height;
+    uniformData[2] = now * 0.001;
+    uniformData[4] = camPos[0]; uniformData[5] = camPos[1]; uniformData[6] = camPos[2];
+    uniformData[8] = camRight[0]; uniformData[9] = camRight[1]; uniformData[10] = camRight[2];
+    uniformData[12] = camUp[0]; uniformData[13] = camUp[1]; uniformData[14] = camUp[2];
+    uniformData[16] = camFwd[0]; uniformData[17] = camFwd[1]; uniformData[18] = camFwd[2];
+    uniformData[19] = GRID_SIZE;
+    device.queue.writeBuffer(uniformBuffer, 0, uniformData);
+
+    // 編碼並提交 GPU 指令
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: context.getCurrentTexture().createView(),
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: { r: 0.05, g: 0.07, b: 0.12, a: 1 },
+      }],
+    });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.draw(3);
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+
+init();
+</script>
+</body>
+</html>
