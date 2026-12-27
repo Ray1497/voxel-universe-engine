@@ -1,1 +1,6 @@
-123
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-math",
+    "crates/core-physics",
+]
