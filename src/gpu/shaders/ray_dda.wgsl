@@ -3,29 +3,21 @@ struct Uniforms {
   time       : f32,
   debrisCount: f32,
   camPos     : vec3f,
-  pad1       : f32,
+  zNear      : f32,
   camRight   : vec3f,
-  pad2       : f32,
+  zFar       : f32,
   camUp      : vec3f,
-  pad3       : f32,
+  fovTan     : f32,
   camFwd     : vec3f,
   pad4       : f32,
   worldSize  : vec3f, // 256.0, 128.0, 256.0
   pad5       : f32,
   blast      : vec4f, // xyz = 爆炸位置, w = 火光強度
-  debrisMin  : vec4f, // xyz = 所有碎塊外包圍盒最小角
-  debrisMax  : vec4f, // xyz = 所有碎塊外包圍盒最大角
-};
-
-struct Debris {
-  posSize : vec4f, // xyz = 中心座標, w = 半徑(大小)
-  info    : vec4f, // x = 體素材質ID, y = 1.0表示啟用
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
 @group(0) @binding(1) var<storage, read> macroGrid : array<u32>;
 @group(0) @binding(2) var<storage, read> chunkPool : array<u32>;
-@group(0) @binding(3) var<storage, read> debris : array<Debris>;
 
 const CHUNK_SIZE : i32 = 32;
 const CHUNK_VOXELS : i32 = 32768; // 32 * 32 * 32
@@ -36,6 +28,11 @@ const EMPTY_CHUNK : u32 = 0xffffffffu;
 
 struct VSOut {
   @builtin(position) pos : vec4f,
+};
+
+struct FragOut {
+  @location(0) color : vec4f,
+  @builtin(frag_depth) depth : f32,
 };
 
 @vertex
@@ -56,21 +53,18 @@ fn hash3(p : vec3f) -> f32 {
   return fract((r.x + r.y) * r.z);
 }
 
-// 程序化星際背景：深空漸層 + 星雲色帶 + 閃爍星辰 + 太陽散射光暈
 fn getSpaceSky(rd : vec3f, sunDir : vec3f) -> vec3f {
   let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
   let horizonCol = vec3f(0.08, 0.13, 0.24);
   let zenithCol  = vec3f(0.015, 0.025, 0.065);
   var col = mix(horizonCol, zenithCol, pow(skyT, 0.75));
 
-  // 微微傾斜的銀河星雲色帶
   let bandCoord = rd.y * 0.75 + rd.x * 0.45 - rd.z * 0.35;
   let band = exp(-bandCoord * bandCoord * 14.0);
   let nebulaWave = sin(rd.x * 5.0 + rd.z * 3.0) * 0.5 + 0.5;
   let nebulaCol = mix(vec3f(0.08, 0.18, 0.36), vec3f(0.22, 0.10, 0.32), nebulaWave);
   col += nebulaCol * band * 0.38;
 
-  // 遠方閃爍星空（雙層網格，避免規律感）
   let starGrid1 = floor(rd * 180.0);
   let s1 = hash3(starGrid1);
   if (s1 > 0.9965) {
@@ -85,7 +79,6 @@ fn getSpaceSky(rd : vec3f, sunDir : vec3f) -> vec3f {
     col += vec3f(0.95, 0.97, 1.0) * 0.55;
   }
 
-  // 太陽本體與大氣散射光暈
   let sunDot = max(dot(rd, sunDir), 0.0);
   col += vec3f(1.0, 0.82, 0.55) * pow(sunDot, 12.0) * 0.22;
   col += vec3f(1.0, 0.92, 0.75) * pow(sunDot, 128.0) * 0.9;
@@ -129,22 +122,12 @@ fn intersectBox(ro : vec3f, rd : vec3f, bmin : vec3f, bmax : vec3f) -> vec2f {
   return vec2f(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
-fn intersectBoxFast(ro : vec3f, invD : vec3f, bmin : vec3f, bmax : vec3f) -> vec2f {
-  let t0 = (bmin - ro) * invD;
-  let t1 = (bmax - ro) * invD;
-  let tmin = min(t0, t1);
-  let tmax = max(t0, t1);
-  return vec2f(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
-}
-
 struct Hit {
-  found    : bool,
-  id       : u32,
-  normal   : vec3f,
-  pos      : vec3f,
-  dist     : f32,
-  isDebris : bool,
-  edgeDist : f32,
+  found  : bool,
+  id     : u32,
+  normal : vec3f,
+  pos    : vec3f,
+  dist   : f32,
 };
 
 fn traceChunkDDA(
@@ -308,66 +291,14 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxMacroSteps : i32) -> Hit {
   return hit;
 }
 
-fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
-  var best : Hit;
-  best.found = false;
-  best.dist = currentBestDist;
-  best.isDebris = false;
-  best.edgeDist = 0.5;
-
-  let count = min(i32(u.debrisCount), i32(arrayLength(&debris)));
-  if (count <= 0 || u.debrisMax.x < u.debrisMin.x) {
-    return best;
-  }
-
-  // 將除法提到迴圈外，避免每個碎塊重複算 1.0 / rd
-  let safeSign = select(vec3f(1.0), vec3f(-1.0), rd < vec3f(0.0));
-  let safeRd = select(rd, safeSign * 1e-6, abs(rd) < vec3f(1e-6));
-  let invD = 1.0 / safeRd;
-
-  // 先測整個碎塊群的外包圍盒：沒對準碎塊區或被地形擋住的像素直接跳過迴圈
-  let groupHit = intersectBoxFast(ro, invD, u.debrisMin.xyz, u.debrisMax.xyz);
-  if (groupHit.y < max(groupHit.x, 0.0) || groupHit.x >= currentBestDist) {
-    return best;
-  }
-
-  for (var i = 0; i < count; i++) {
-    let d = debris[i];
-    let r = d.posSize.w;
-    if (d.info.y < 0.5 || r <= 0.001) { continue; }
-    let c = d.posSize.xyz;
-    let tHit = intersectBoxFast(ro, invD, c - vec3f(r), c + vec3f(r));
-    if (tHit.y >= max(tHit.x, 0.0) && tHit.x > 0.0 && tHit.x < best.dist) {
-      best.found = true;
-      best.dist = tHit.x;
-      best.pos = ro + rd * tHit.x;
-      best.id = u32(d.info.x);
-      best.isDebris = true;
-      let rel = (best.pos - c) / r;
-      let a = abs(rel);
-      if (a.x > a.y && a.x > a.z) {
-        best.normal = vec3f(sign(rel.x), 0.0, 0.0);
-        best.edgeDist = (1.0 - max(a.y, a.z)) * 0.5;
-      } else if (a.y > a.z) {
-        best.normal = vec3f(0.0, sign(rel.y), 0.0);
-        best.edgeDist = (1.0 - max(a.x, a.z)) * 0.5;
-      } else {
-        best.normal = vec3f(0.0, 0.0, sign(rel.z));
-        best.edgeDist = (1.0 - max(a.x, a.y)) * 0.5;
-      }
-    }
-  }
-  return best;
-}
-
 @fragment
-fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
+fn fs_main(@builtin(position) fragCoord : vec4f) -> FragOut {
   let uv = (fragCoord.xy / u.resolution) * 2.0 - 1.0;
   let aspect = u.resolution.x / u.resolution.y;
   let sx = uv.x * aspect;
   let sy = -uv.y;
 
-  let rd = normalize(u.camFwd + sx * u.camRight * 0.65 + sy * u.camUp * 0.65);
+  let rd = normalize(u.camFwd + sx * u.camRight * u.fovTan + sy * u.camUp * u.fovTan);
   let ro = u.camPos;
 
   let sunAngle = u.time * 0.15 + 0.6;
@@ -376,24 +307,20 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   let skyColor = getSpaceSky(rd, sunDir);
   var color = skyColor;
 
-  var hit = traceVoxels(ro, rd, 28);
-  let dHit = traceDebris(ro, rd, hit.dist);
-  if (dHit.found) {
-    hit = dHit;
-  }
+  let hit = traceVoxels(ro, rd, 28);
 
   if (hit.found) {
     var albedo = getVoxelColor(hit.id);
     var n = hit.normal;
 
-    if (hit.id != 4u && !hit.isDebris) {
+    if (hit.id != 4u) {
       let cell = floor(hit.pos - n * 0.01);
       let jitter = (hash3(cell) - 0.5) * 0.14;
       albedo = clamp(albedo * (1.0 + jitter), vec3f(0.0), vec3f(1.0));
     }
 
     var spec = 0.0;
-    if (hit.id == 4u && !hit.isDebris && n.y > 0.5) {
+    if (hit.id == 4u && n.y > 0.5) {
       let w1 = sin(hit.pos.x * 1.1 + u.time * 2.2) * cos(hit.pos.z * 0.9 - u.time * 1.7);
       let w2 = sin((hit.pos.x + hit.pos.z) * 0.8 - u.time * 2.8);
       n = normalize(vec3f(w1 * 0.08, 1.0, w2 * 0.08));
@@ -418,18 +345,12 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       spec = pow(max(dot(n, halfV), 0.0), 48.0) * 1.1 * shadow;
     }
 
-    var edge : f32;
-    if (hit.isDebris) {
-      edge = hit.edgeDist;
-    } else {
-      let f = fract(hit.pos);
-      edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
-    }
+    let f = fract(hit.pos);
+    let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
     let edgeAO = smoothstep(0.0, 0.06, edge) * 0.15 + 0.85;
 
     var litColor = albedo * (diff * 0.92 + hemi * 0.30) * edgeAO + vec3f(spec);
 
-    // 動態爆炸火光點光源
     if (u.blast.w > 0.01) {
       let toBlast = u.blast.xyz - hit.pos;
       let bDistSq = dot(toBlast, toBlast);
@@ -440,12 +361,22 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       litColor += albedo * vec3f(1.0, 0.58, 0.18) * (bNdl * 0.8 + 0.2) * atten * 4.5;
     }
 
-    // 遠景大氣霧氣：拉遠起始距離至 220 格、最高濃度 0.45，避免島嶼看起來像半透明
     let fogFactor = clamp((hit.dist - 220.0) / 320.0, 0.0, 0.45);
     color = mix(litColor, skyColor, fogFactor * fogFactor);
   }
 
   color = color / (color + vec3f(1.0));
   color = pow(color, vec3f(1.0 / 2.2));
-  return vec4f(color, 1.0);
+
+  // 輸出與 Instanced Cube Pass 完全一致的透視 NDC 深度 (0..1)
+  var out : FragOut;
+  out.color = vec4f(color, 1.0);
+  if (hit.found) {
+    let zc = max(dot(hit.pos - ro, u.camFwd), u.zNear);
+    let k = u.zFar / (u.zFar - u.zNear);
+    out.depth = clamp(k * (1.0 - u.zNear / zc), 0.0, 1.0);
+  } else {
+    out.depth = 1.0;
+  }
+  return out;
 }
