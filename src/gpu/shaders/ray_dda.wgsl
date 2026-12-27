@@ -138,7 +138,11 @@ fn traceChunkDDA(
       hit.id = id;
       hit.dist = t;
       hit.pos = ro + rd * t;
-      hit.normal = select(-vec3f(stepDir) * mask, entryNormal, i == 0);
+      if (i == 0) {
+		  hit.normal = entryNormal;
+		} else {
+		  hit.normal = -vec3f(stepDir) * mask;
+		}
       return hit;
     }
 
