@@ -12,22 +12,57 @@ interface DebrisParticle {
   life: number;
 }
 
+const CHUNK_SIZE = 32;
+const CHUNK_VOXELS = 32 * 32 * 32; // 32768
+const WORLD_CX = 8;
+const WORLD_CY = 4;
+const WORLD_CZ = 8;
+const WORLD_W = 256;
+const WORLD_H = 128;
+const WORLD_D = 256;
+const EMPTY_CHUNK = 0xffffffff;
+
+// 相容舊版單層與新版雙層稀疏網格
+let useSparse = false;
 let gridSize = 64;
 let voxels: Uint32Array | null = null;
+let macroGrid: Uint32Array | null = null;
+let chunkPool: Uint32Array | null = null;
+
 let debrisOut: Float32Array | null = null;
 let header: Int32Array | null = null;
 let pool: DebrisParticle[] = [];
 let tickId = 0;
 
 function getVoxel(x: number, y: number, z: number): number {
-  if (!voxels || x < 0 || y < 0 || z < 0 || x >= gridSize || y >= gridSize || z >= gridSize) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+
+  if (useSparse && macroGrid && chunkPool) {
+    if (ix < 0 || iy < 0 || iz < 0 || ix >= WORLD_W || iy >= WORLD_H || iz >= WORLD_D) {
+      return 0;
+    }
+    const cx = ix >> 5;
+    const cy = iy >> 5;
+    const cz = iz >> 5;
+    const slot = macroGrid[cx + cy * WORLD_CX + cz * WORLD_CX * WORLD_CY];
+    if (slot === EMPTY_CHUNK) return 0;
+
+    const lx = ix & 31;
+    const ly = iy & 31;
+    const lz = iz & 31;
+    return chunkPool[slot * CHUNK_VOXELS + lx + ly * CHUNK_SIZE + lz * CHUNK_SIZE * CHUNK_SIZE];
+  }
+
+  if (!voxels || ix < 0 || iy < 0 || iz < 0 || ix >= gridSize || iy >= gridSize || iz >= gridSize) {
     return 0;
   }
-  return voxels[x + y * gridSize + z * gridSize * gridSize];
+  return voxels[ix + iy * gridSize + iz * gridSize * gridSize];
 }
 
 function stepPhysics(dt: number) {
-  if (!voxels || !debrisOut || !header) return;
+  if ((!voxels && !chunkPool) || !debrisOut || !header) return;
 
   const gravity = -28.0;
   const active: DebrisParticle[] = [];
@@ -38,29 +73,44 @@ function stepPhysics(dt: number) {
 
     p.vy += gravity * dt;
 
-    // Y 軸與體素地面碰撞彈跳
-    const nextY = p.y + p.vy * dt;
-    if (getVoxel(Math.floor(p.x), Math.floor(nextY - p.size), Math.floor(p.z)) !== 0) {
-      p.vy = -p.vy * 0.45;
-      p.vx *= 0.78;
-      p.vz *= 0.78;
-    } else {
-      p.y = nextY;
-    }
+    // 依速度決定子步數，避免高速碎片直接穿過薄體素層
+    const speed = Math.hypot(p.vx, p.vy, p.vz);
+    const steps = Math.min(4, Math.max(1, Math.ceil((speed * dt) / 0.45)));
+    const subDt = dt / steps;
+    const r = Math.max(0.15, p.size * 0.85);
 
-    // X / Z 軸側邊碰撞
-    const nextX = p.x + p.vx * dt;
-    if (getVoxel(Math.floor(nextX), Math.floor(p.y), Math.floor(p.z)) !== 0) {
-      p.vx = -p.vx * 0.5;
-    } else {
-      p.x = nextX;
-    }
+    for (let s = 0; s < steps; s++) {
+      // Y 軸碰撞
+      const nextY = p.y + p.vy * subDt;
+      const checkY = p.vy < 0 ? nextY - r : nextY + r;
+      if (getVoxel(p.x, checkY, p.z) !== 0) {
+        if (p.vy < 0) {
+          p.y = Math.floor(checkY) + 1.0 + r;
+        }
+        p.vy = Math.abs(p.vy) < 1.2 ? 0 : -p.vy * 0.42;
+        p.vx *= 0.82;
+        p.vz *= 0.82;
+      } else {
+        p.y = nextY;
+      }
 
-    const nextZ = p.z + p.vz * dt;
-    if (getVoxel(Math.floor(p.x), Math.floor(p.y), Math.floor(nextZ)) !== 0) {
-      p.vz = -p.vz * 0.5;
-    } else {
-      p.z = nextZ;
+      // X 軸碰撞
+      const nextX = p.x + p.vx * subDt;
+      const checkX = p.vx < 0 ? nextX - r : nextX + r;
+      if (getVoxel(checkX, p.y, p.z) !== 0) {
+        p.vx = -p.vx * 0.45;
+      } else {
+        p.x = nextX;
+      }
+
+      // Z 軸碰撞
+      const nextZ = p.z + p.vz * subDt;
+      const checkZ = p.vz < 0 ? nextZ - r : nextZ + r;
+      if (getVoxel(p.x, p.y, checkZ) !== 0) {
+        p.vz = -p.vz * 0.45;
+      } else {
+        p.z = nextZ;
+      }
     }
 
     active.push(p);
@@ -93,8 +143,16 @@ function stepPhysics(dt: number) {
 self.onmessage = (e: MessageEvent) => {
   const msg = e.data;
   if (msg.type === 'init') {
-    gridSize = msg.gridSize;
-    voxels = new Uint32Array(msg.voxelSab);
+    if (msg.macroGridSab && msg.chunkPoolSab) {
+      useSparse = true;
+      macroGrid = new Uint32Array(msg.macroGridSab);
+      chunkPool = new Uint32Array(msg.chunkPoolSab);
+    } else {
+      useSparse = false;
+      gridSize = msg.gridSize ?? 64;
+      voxels = new Uint32Array(msg.voxelSab);
+    }
+
     debrisOut = new Float32Array(msg.debrisSab);
     header = new Int32Array(msg.headerSab, 0, HEADER_INTS);
 
