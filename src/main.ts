@@ -22,6 +22,14 @@ async function main() {
 
   try {
     const gpu = await initWebGPU(canvas);
+
+    // 明確設定 WebGPU Canvas，解決 getCurrentTexture: canvas is not configured
+    gpu.context.configure({
+      device: gpu.device,
+      format: gpu.format,
+      alphaMode: 'opaque',
+    });
+
     const renderer = new VoxelRenderer(gpu);
     const sabOk = typeof SharedArrayBuffer !== 'undefined';
 
