@@ -41,6 +41,8 @@ export class VoxelRenderer {
   private debrisBuffer: GPUBuffer;
 
   private chunks: ChunkManager;
+  private macroGridShared: Uint32Array;
+  private chunkPoolShared: Uint32Array;
   private debrisGpuData: Float32Array;
   private simHeader: Int32Array;
   private worker: Worker;
@@ -90,16 +92,26 @@ export class VoxelRenderer {
     this.chunks.generateArchipelago();
     this.voxelCount = WORLD_W * WORLD_H * WORLD_D;
 
-    // 2. 初始化 SharedArrayBuffer 與物理 Worker
+    // 2. 初始化 SharedArrayBuffer 與物理 Worker（改傳真實的 macroGrid + chunkPool）
     const { voxelSab, debrisSab, headerSab } = createSharedSimBuffers(16);
     this.debrisGpuData = new Float32Array(debrisSab);
     this.simHeader = new Int32Array(headerSab);
+
+    const macroGridSab = new SharedArrayBuffer(this.chunks.macroGrid.byteLength);
+    this.macroGridShared = new Uint32Array(macroGridSab);
+    this.macroGridShared.set(this.chunks.macroGrid);
+
+    const chunkPoolSab = new SharedArrayBuffer(this.chunks.chunkPool.byteLength);
+    this.chunkPoolShared = new Uint32Array(chunkPoolSab);
+    this.chunkPoolShared.set(this.chunks.chunkPool);
 
     this.worker = new Worker(new URL('../sim/sim.worker.ts', import.meta.url), { type: 'module' });
     this.worker.postMessage({
       type: 'init',
       gridSize: 4,
       voxelSab,
+      macroGridSab,
+      chunkPoolSab,
       debrisSab,
       headerSab,
     });
@@ -307,6 +319,11 @@ export class VoxelRenderer {
     }
 
     if (changed) {
+      // 同步更新給物理 Worker 用的 SharedArrayBuffer
+      this.macroGridShared.set(this.chunks.macroGrid);
+      this.chunkPoolShared.set(this.chunks.chunkPool);
+
+      // 同步更新給 WebGPU 渲染用的 Buffer
       this.gpu.device.queue.writeBuffer(
         this.macroBuffer,
         0,
