@@ -1,14 +1,11 @@
 export const CHUNK_SIZE = 32;
 export const CHUNK_VOXEL_COUNT = CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE; // 32,768
 
-// 宏觀世界網格尺寸（單位：Chunk 數量）
-// 總世界體素尺寸 = (8*32) x (4*32) x (8*32) = 256 x 128 x 256
 export const WORLD_CHUNKS_X = 8;
 export const WORLD_CHUNKS_Y = 4;
 export const WORLD_CHUNKS_Z = 8;
 export const EMPTY_CHUNK = 0xffffffff;
 
-// 簡單的確定性 2D 雜湊 (回傳 0.0 ~ 1.0)
 function hash2D(x: number, z: number): number {
   let n = Math.imul(x, 374761393) + Math.imul(z, 668265263);
   n = Math.imul(n ^ (n >>> 13), 1274126177);
@@ -16,18 +13,18 @@ function hash2D(x: number, z: number): number {
 }
 
 export class ChunkManager {
-  /** 宏觀索引表：存每個 Chunk 在 pool 中的 slot 索引，或 EMPTY_CHUNK (-1) */
   public readonly macroGrid: Uint32Array;
-  /** 實體區塊池：只儲存非空的 Chunk 資料 */
   public readonly chunkPool: Uint32Array;
   public readonly maxChunks: number;
 
   private freeSlots: number[] = [];
   private activeCount = 0;
 
-  // 目前串流視窗的左下角 Chunk 座標 (全域)
   private currentOriginCX: number | null = null;
   private currentOriginCZ: number | null = null;
+
+  // 地形破壞記憶：紀錄被玩家修改/炸毀的全域體素座標 "wx,wy,wz" -> matId
+  private deltaEdits = new Map<string, number>();
 
   constructor(maxChunks = 64) {
     this.maxChunks = maxChunks;
@@ -44,11 +41,14 @@ export class ChunkManager {
     return this.activeCount;
   }
 
+  public get editCount(): number {
+    return this.deltaEdits.size;
+  }
+
   private getMacroIndex(cx: number, cy: number, cz: number): number {
     return cx + cy * WORLD_CHUNKS_X + cz * WORLD_CHUNKS_X * WORLD_CHUNKS_Y;
   }
 
-  /** 清空所有 Chunk 並歸還所有 Slot */
   public clearAll() {
     this.macroGrid.fill(EMPTY_CHUNK);
     this.freeSlots.length = 0;
@@ -58,7 +58,6 @@ export class ChunkManager {
     this.activeCount = 0;
   }
 
-  /** 讀取世界體素座標 (wx, wy, wz) */
   public getVoxel(wx: number, wy: number, wz: number): number {
     const cx = wx >> 5;
     const cy = wy >> 5;
@@ -79,8 +78,8 @@ export class ChunkManager {
     return this.chunkPool[slot * CHUNK_VOXEL_COUNT + lx + ly * CHUNK_SIZE + lz * CHUNK_SIZE * CHUNK_SIZE];
   }
 
-  /** 寫入世界體素座標，若該區塊原本是空的會自動配置新 Slot */
-  public setVoxel(wx: number, wy: number, wz: number, id: number): boolean {
+  /** 內部寫入（不記錄到玩家破壞記憶，供地形生成使用） */
+  private setVoxelInternal(wx: number, wy: number, wz: number, id: number): boolean {
     const cx = wx >> 5;
     const cy = wy >> 5;
     const cz = wz >> 5;
@@ -112,10 +111,35 @@ export class ChunkManager {
     return true;
   }
 
-  /**
-   * 根據「全域 Chunk 座標 (originCX, originCZ)」串流生成 256×128×256 的浮島視野
-   * 若座標沒有改變則不做任何事，回傳 false
-   */
+  /** 對外寫入（自動寫入破壞記憶 Delta Cache） */
+  public setVoxel(wx: number, wy: number, wz: number, id: number): boolean {
+    const changed = this.setVoxelInternal(wx, wy, wz, id);
+    if (changed && this.currentOriginCX !== null && this.currentOriginCZ !== null) {
+      const gx = this.currentOriginCX * CHUNK_SIZE + wx;
+      const gz = this.currentOriginCZ * CHUNK_SIZE + wz;
+      this.deltaEdits.set(`${gx},${wy},${gz}`, id);
+    }
+    return changed;
+  }
+
+  /** 在指定局部座標種一棵體素小樹 (樹幹=5, 樹葉=6) */
+  private placeTree(x: number, baseY: number, z: number, height: number) {
+    for (let y = 1; y <= height; y++) {
+      this.setVoxelInternal(x, baseY + y, z, 5); // 樹幹
+    }
+    const crownY = baseY + height;
+    for (let dy = -1; dy <= 2; dy++) {
+      const r = dy === 2 ? 1 : 2;
+      for (let dz = -r; dz <= r; dz++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (Math.abs(dx) === 2 && Math.abs(dz) === 2 && dy === -1) continue;
+          if (dy === 2 && Math.abs(dx) + Math.abs(dz) > 1) continue;
+          this.setVoxelInternal(x + dx, crownY + dy, z + dz, 6); // 樹葉
+        }
+      }
+    }
+  }
+
   public streamAround(originCX: number, originCZ: number): boolean {
     if (this.currentOriginCX === originCX && this.currentOriginCZ === originCZ) {
       return false;
@@ -125,8 +149,7 @@ export class ChunkManager {
 
     this.clearAll();
 
-    // 以 3×3 個鄰近宏觀區塊為種子，確定性地產生不會在邊界被切斷的無限浮島
-    const cellSize = 64; // 每 64 格有機會長出一座浮島
+    const cellSize = 64;
     const worldMinX = originCX * CHUNK_SIZE;
     const worldMinZ = originCZ * CHUNK_SIZE;
     const worldMaxX = worldMinX + WORLD_CHUNKS_X * CHUNK_SIZE;
@@ -139,19 +162,17 @@ export class ChunkManager {
 
     for (let cz = minCellZ; cz <= maxCellZ; cz++) {
       for (let cx = minCellX; cx <= maxCellX; cx++) {
-        // 約 55% 機率在這個格子長出一座浮島
         if (hash2D(cx, cz) > 0.55) continue;
 
-        const r = 18 + Math.floor(hash2D(cx + 17, cz - 31) * 22); // 半徑 18 ~ 40
-        const h = 14 + Math.floor(hash2D(cx - 53, cz + 11) * 20); // 高度 14 ~ 34
+        const r = 18 + Math.floor(hash2D(cx + 17, cz - 31) * 22);
+        const h = 14 + Math.floor(hash2D(cx - 53, cz + 11) * 20);
         const offX = (hash2D(cx + 91, cz + 7) - 0.5) * 20;
         const offZ = (hash2D(cx - 13, cz - 79) - 0.5) * 20;
-        const baseY = 6 + Math.floor(hash2D(cx + 3, cz + 41) * 18); // 浮島海拔起伏
+        const baseY = 6 + Math.floor(hash2D(cx + 3, cz + 41) * 18);
 
         const islWorldX = cx * cellSize + cellSize * 0.5 + offX;
         const islWorldZ = cz * cellSize + cellSize * 0.5 + offZ;
 
-        // 轉成目前視窗的局部座標 (0 ~ 255)
         const localCX = islWorldX - worldMinX;
         const localCZ = islWorldZ - worldMinZ;
 
@@ -174,18 +195,37 @@ export class ChunkManager {
             const bottomY = Math.max(2, Math.floor(baseY - (1.0 - d * d) * 6));
 
             for (let y = bottomY; y <= topY; y++) {
-              let mat = 3; // 岩石
-              if (y === topY) mat = 1; // 草地
-              else if (y >= topY - 3) mat = 2; // 泥土
-              this.setVoxel(x, y, z, mat);
+              let mat = 3;
+              if (y === topY) mat = 1;
+              else if (y >= topY - 3) mat = 2;
+              this.setVoxelInternal(x, y, z, mat);
             }
 
             if (topY < baseY + 2 && baseY <= 12) {
               for (let y = topY + 1; y <= baseY + 2; y++) {
-                this.setVoxel(x, y, z, 4); // 水
+                this.setVoxelInternal(x, y, z, 4);
               }
+            } else if (d < 0.72 && topY >= baseY + 3 && hash2D(wx * 3, wz * 3) > 0.968) {
+              // 在島嶼高處草地稀疏地長出體素樹木
+              const treeH = 4 + Math.floor(hash2D(wx + 19, wz - 23) * 3);
+              this.placeTree(x, topY, z, treeH);
             }
           }
+        }
+      }
+    }
+
+    // 重新套用目前視窗範圍內的玩家破壞/修改記憶
+    if (this.deltaEdits.size > 0) {
+      for (const [key, matId] of this.deltaEdits) {
+        const parts = key.split(',');
+        const gx = Number(parts[0]);
+        const gy = Number(parts[1]);
+        const gz = Number(parts[2]);
+        const lx = gx - worldMinX;
+        const lz = gz - worldMinZ;
+        if (lx >= 0 && lx < WORLD_CHUNKS_X * CHUNK_SIZE && lz >= 0 && lz < WORLD_CHUNKS_Z * CHUNK_SIZE) {
+          this.setVoxelInternal(lx, gy, lz, matId);
         }
       }
     }
@@ -193,7 +233,6 @@ export class ChunkManager {
     return true;
   }
 
-  /** 原本的靜態多島嶼群島地形（保留備用） */
   public generateArchipelago() {
     const islands = [
       { cx: 128, cz: 128, r: 42, h: 28 },
@@ -223,12 +262,12 @@ export class ChunkManager {
             let mat = 3;
             if (y === topY) mat = 1;
             else if (y >= topY - 3) mat = 2;
-            this.setVoxel(x, y, z, mat);
+            this.setVoxelInternal(x, y, z, mat);
           }
 
           if (topY < 10) {
             for (let y = topY + 1; y <= 10; y++) {
-              this.setVoxel(x, y, z, 4);
+              this.setVoxelInternal(x, y, z, 4);
             }
           }
         }
