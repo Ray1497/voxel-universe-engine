@@ -2,6 +2,7 @@
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
 export const analyze_collapse: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+export const analyze_collapse_clusters: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
 export const physics_version: () => [number, number];
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_malloc: (a: number, b: number) => number;

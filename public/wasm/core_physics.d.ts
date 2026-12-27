@@ -2,9 +2,16 @@
 /* eslint-disable */
 
 /**
- * 供 JS/TS 呼叫的 FEA 結構應力崩塌檢測
+ * 舊版 API（保留向下相容）
  */
 export function analyze_collapse(voxels: Uint32Array | number[], w: number, h: number, d: number, max_cantilever: number): Uint32Array;
+
+/**
+ * 材質承重權重 + 連通分群崩塌檢測
+ * 回傳扁平陣列，每 4 個 u32 代表一顆失去支撐的體素：[x, y, z, cluster_id]
+ * - anchor_edges: 若分析範圍比整座長橋小，可設為 true 將左右邊界視為錨點
+ */
+export function analyze_collapse_clusters(voxels: Uint32Array | number[], w: number, h: number, d: number, base_cantilever: number, anchor_edges: boolean): Uint32Array;
 
 /**
  * 測試 WASM 是否正常連線
@@ -16,6 +23,7 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
     readonly analyze_collapse: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number];
+    readonly analyze_collapse_clusters: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number];
     readonly physics_version: () => [number, number];
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_malloc: (a: number, b: number) => number;

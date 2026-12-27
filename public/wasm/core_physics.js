@@ -1,7 +1,7 @@
 /* @ts-self-types="./core_physics.d.ts" */
 
 /**
- * 供 JS/TS 呼叫的 FEA 結構應力崩塌檢測
+ * 舊版 API（保留向下相容）
  * @param {Uint32Array | number[]} voxels
  * @param {number} w
  * @param {number} h
@@ -20,6 +20,32 @@ export function analyze_collapse(voxels, w, h, d, max_cantilever) {
     var v6 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
     return v6;
+}
+
+/**
+ * 材質承重權重 + 連通分群崩塌檢測
+ * 回傳扁平陣列，每 4 個 u32 代表一顆失去支撐的體素：[x, y, z, cluster_id]
+ * - anchor_edges: 若分析範圍比整座長橋小，可設為 true 將左右邊界視為錨點
+ * @param {Uint32Array | number[]} voxels
+ * @param {number} w
+ * @param {number} h
+ * @param {number} d
+ * @param {number} base_cantilever
+ * @param {boolean} anchor_edges
+ * @returns {Uint32Array}
+ */
+export function analyze_collapse_clusters(voxels, w, h, d, base_cantilever, anchor_edges) {
+    const val2 = +w;
+    const val3 = +h;
+    const val4 = +d;
+    const val5 = +base_cantilever;
+    const val6 = +anchor_edges;
+    const ptr0 = passArray32ToWasm0(voxels, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.analyze_collapse_clusters(ptr0, len0, val2, val3, val4, val5, val6);
+    var v7 = getArrayU32FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 4, 4);
+    return v7;
 }
 
 /**
