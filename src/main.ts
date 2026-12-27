@@ -1,4 +1,6 @@
 import { initWebGPU } from './gpu/context';
+import { VoxelRenderer } from './gpu/voxel_renderer';
+import { GRID_SIZE } from './gpu/buffers';
 
 async function bootstrap() {
   const hud = document.getElementById('hud')!;
@@ -8,13 +10,9 @@ async function bootstrap() {
 
   try {
     const gpu = await initWebGPU(canvas);
-    // 把原本這兩行：
-    // const info = await gpu.adapter.requestAdapterInfo?.().catch(() => null);
-    // const gpuName = info?.description || info?.vendor || 'Unknown GPU';
-
-    // 改成這樣：
     const info = gpu.adapter.info;
     const gpuName = info?.description || info?.vendor || 'Unknown GPU';
+    const renderer = new VoxelRenderer(gpu);
 
     let frameCount = 0;
     let lastTime = performance.now();
@@ -28,33 +26,14 @@ async function bootstrap() {
         lastTime = now;
 
         hud.innerHTML = [
-          `[WebGPU Engine - Day 1 冒煙測試]`,
-          `GPU: ${gpuName}`,
-          `SharedArrayBuffer: ${sabOk ? '✅ 已解鎖 (COOP/COEP OK)' : '❌ 未啟用'}`,
-          `解析度: ${canvas.width} x ${canvas.height} | FPS: ${fps}`,
+          `[WebGPU + WGSL 零依賴光線追蹤微體素]`,
+          `GPU: ${gpuName} | SAB: ${sabOk ? '✅' : '❌'}`,
+          `體素: ${GRID_SIZE}³ (${renderer.voxelCount.toLocaleString()}) | FPS: ${fps}`,
+          `操作：拖曳旋轉視角 | 滾輪縮放`,
         ].join('<br>');
       }
 
-      // 用呼吸燈色確認 WebGPU RenderPass 每一幀都在正常執行
-      const t = now * 0.001;
-      const r = 0.05 + 0.03 * Math.sin(t);
-      const g = 0.08 + 0.04 * Math.sin(t + 2.0);
-      const b = 0.14 + 0.05 * Math.sin(t + 4.0);
-
-      const encoder = gpu.device.createCommandEncoder();
-      const pass = encoder.beginRenderPass({
-        colorAttachments: [
-          {
-            view: gpu.context.getCurrentTexture().createView(),
-            loadOp: 'clear',
-            storeOp: 'store',
-            clearValue: { r, g, b, a: 1.0 },
-          },
-        ],
-      });
-      pass.end();
-      gpu.device.queue.submit([encoder.finish()]);
-
+      renderer.render(now * 0.001);
       requestAnimationFrame(frame);
     }
 
