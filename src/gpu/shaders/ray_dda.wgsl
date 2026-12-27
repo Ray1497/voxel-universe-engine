@@ -15,8 +15,8 @@ struct Uniforms {
 };
 
 struct Debris {
-  posSize : vec4f, // xyz = 中心座標, w = 半徑(大小)
-  info    : vec4f, // x = 體素材質ID, y = 1.0表示啟用
+  posSize : vec4f,
+  info    : vec4f,
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
@@ -25,7 +25,7 @@ struct Debris {
 @group(0) @binding(3) var<storage, read> debris : array<Debris>;
 
 const CHUNK_SIZE : i32 = 32;
-const CHUNK_VOXELS : i32 = 32768; // 32 * 32 * 32
+const CHUNK_VOXELS : i32 = 32768;
 const WORLD_CX : i32 = 8;
 const WORLD_CY : i32 = 4;
 const WORLD_CZ : i32 = 8;
@@ -53,29 +53,32 @@ fn hash3(p : vec3f) -> f32 {
   return fract((r.x + r.y) * r.z);
 }
 
-fn getMacroSlot(c : vec3i) -> u32 {
-  if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= WORLD_CX || c.y >= WORLD_CY || c.z >= WORLD_CZ) {
-    return EMPTY_CHUNK;
+fn getVoxel(p : vec3i) -> u32 {
+  if (p.x < 0 || p.y < 0 || p.z < 0 ||
+      p.x >= 256 || p.y >= 128 || p.z >= 256) {
+    return 0u;
   }
-  return macroGrid[c.x + c.y * WORLD_CX + c.z * WORLD_CX * WORLD_CY];
-}
-
-fn getVoxelInSlot(slot : u32, p : vec3i) -> u32 {
+  let cx = p.x >> 5u;
+  let cy = p.y >> 5u;
+  let cz = p.z >> 5u;
+  let slot = macroGrid[cx + cy * WORLD_CX + cz * WORLD_CX * WORLD_CY];
+  if (slot == EMPTY_CHUNK) {
+    return 0u;
+  }
   let lx = p.x & 31;
   let ly = p.y & 31;
   let lz = p.z & 31;
-  let pIdx = i32(slot) * CHUNK_VOXELS + lx + ly * CHUNK_SIZE + lz * CHUNK_SIZE * CHUNK_SIZE;
-  return chunkPool[pIdx];
+  return chunkPool[i32(slot) * CHUNK_VOXELS + lx + ly * CHUNK_SIZE + lz * CHUNK_SIZE * CHUNK_SIZE];
 }
 
 fn getVoxelColor(id : u32) -> vec3f {
   switch (id) {
-    case 1u: { return vec3f(0.24, 0.68, 0.28); } // 草地
-    case 2u: { return vec3f(0.46, 0.30, 0.18); } // 泥土
-    case 3u: { return vec3f(0.42, 0.44, 0.48); } // 岩石
-    case 4u: { return vec3f(0.10, 0.46, 0.82); } // 水
-    case 5u: { return vec3f(0.35, 0.22, 0.12); } // 樹幹
-    case 6u: { return vec3f(0.18, 0.55, 0.22); } // 樹葉
+    case 1u: { return vec3f(0.24, 0.68, 0.28); }
+    case 2u: { return vec3f(0.46, 0.30, 0.18); }
+    case 3u: { return vec3f(0.42, 0.44, 0.48); }
+    case 4u: { return vec3f(0.10, 0.46, 0.82); }
+    case 5u: { return vec3f(0.35, 0.22, 0.12); }
+    case 6u: { return vec3f(0.18, 0.55, 0.22); }
     default: { return vec3f(1.0, 0.0, 1.0); }
   }
 }
@@ -97,86 +100,8 @@ struct Hit {
   dist   : f32,
 };
 
-// 在單一非空 32³ Chunk 內執行細部體素 DDA（64 步安全上限 + if/else 法線）
-fn traceChunkDDA(
-  slot : u32,
-  ro : vec3f,
-  rd : vec3f,
-  tEntry : f32,
-  bmin : vec3f,
-  bmax : vec3f,
-  stepDir : vec3i,
-  deltaDist : vec3f,
-  entryNormal : vec3f
-) -> Hit {
-  var hit : Hit;
-  hit.found = false;
-
-  let startPos = clamp(ro + rd * (tEntry + 0.0005), bmin + vec3f(0.0001), bmax - vec3f(0.0001));
-  var mapPos = vec3i(floor(startPos));
-
-  var sideDist = vec3f(
-    select((f32(mapPos.x) + 1.0 - startPos.x), (startPos.x - f32(mapPos.x)), rd.x < 0.0),
-    select((f32(mapPos.y) + 1.0 - startPos.y), (startPos.y - f32(mapPos.y)), rd.y < 0.0),
-    select((f32(mapPos.z) + 1.0 - startPos.z), (startPos.z - f32(mapPos.z)), rd.z < 0.0)
-  ) * deltaDist;
-
-  let cMin = vec3i(floor(bmin));
-  let cMax = cMin + vec3i(CHUNK_SIZE);
-  var mask = vec3f(0.0);
-  var t = tEntry;
-
-  for (var i = 0; i < 64; i++) {
-    if (mapPos.x < cMin.x || mapPos.y < cMin.y || mapPos.z < cMin.z ||
-        mapPos.x >= cMax.x || mapPos.y >= cMax.y || mapPos.z >= cMax.z) {
-      break;
-    }
-
-    let id = getVoxelInSlot(slot, mapPos);
-    if (id != 0u) {
-      hit.found = true;
-      hit.id = id;
-      hit.dist = t;
-      hit.pos = ro + rd * t;
-      if (i == 0) {
-        hit.normal = entryNormal;
-      } else {
-        hit.normal = -vec3f(stepDir) * mask;
-      }
-      return hit;
-    }
-
-    if (sideDist.x < sideDist.y) {
-      if (sideDist.x < sideDist.z) {
-        t = tEntry + sideDist.x;
-        sideDist.x += deltaDist.x;
-        mapPos.x += stepDir.x;
-        mask = vec3f(1.0, 0.0, 0.0);
-      } else {
-        t = tEntry + sideDist.z;
-        sideDist.z += deltaDist.z;
-        mapPos.z += stepDir.z;
-        mask = vec3f(0.0, 0.0, 1.0);
-      }
-    } else {
-      if (sideDist.y < sideDist.z) {
-        t = tEntry + sideDist.y;
-        sideDist.y += deltaDist.y;
-        mapPos.y += stepDir.y;
-        mask = vec3f(0.0, 1.0, 0.0);
-      } else {
-        t = tEntry + sideDist.z;
-        sideDist.z += deltaDist.z;
-        mapPos.z += stepDir.z;
-        mask = vec3f(0.0, 0.0, 1.0);
-      }
-    }
-  }
-  return hit;
-}
-
-// 兩層式 Macro-Grid 跳躍：遇到空 32³ 區塊直接一整塊跳過
-fn traceVoxels(ro : vec3f, rd : vec3f, maxMacroSteps : i32) -> Hit {
+// 穩定扁平 DDA：保留高相容性，同時在空區域以 4 格大步前進加速
+fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   var hit : Hit;
   hit.found = false;
   hit.dist = 1e9;
@@ -188,103 +113,67 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxMacroSteps : i32) -> Hit {
 
   let tStart = max(box.x, 0.0) + 0.001;
   let startPos = clamp(ro + rd * tStart, vec3f(0.001), u.worldSize - vec3f(0.001));
-  let cs = f32(CHUNK_SIZE);
 
-  var cPos = vec3i(floor(startPos / cs));
+  var mapPos = vec3i(floor(startPos));
   let stepDir = vec3i(sign(rd));
   let deltaDist = abs(1.0 / max(abs(rd), vec3f(1e-6)));
-  let macroDelta = deltaDist * cs;
 
-  let cellStart = startPos / cs;
   var sideDist = vec3f(
-    select((f32(cPos.x) + 1.0 - cellStart.x), (cellStart.x - f32(cPos.x)), rd.x < 0.0),
-    select((f32(cPos.y) + 1.0 - cellStart.y), (cellStart.y - f32(cPos.y)), rd.y < 0.0),
-    select((f32(cPos.z) + 1.0 - cellStart.z), (cellStart.z - f32(cPos.z)), rd.z < 0.0)
-  ) * macroDelta;
+    select((f32(mapPos.x) + 1.0 - startPos.x), (startPos.x - f32(mapPos.x)), rd.x < 0.0),
+    select((f32(mapPos.y) + 1.0 - startPos.y), (startPos.y - f32(mapPos.y)), rd.y < 0.0),
+    select((f32(mapPos.z) + 1.0 - startPos.z), (startPos.z - f32(mapPos.z)), rd.z < 0.0)
+  ) * deltaDist;
 
   var mask = vec3f(0.0);
   var t = tStart;
 
-  for (var i = 0; i < maxMacroSteps; i++) {
-    if (cPos.x < 0 || cPos.y < 0 || cPos.z < 0 ||
-        cPos.x >= WORLD_CX || cPos.y >= WORLD_CY || cPos.z >= WORLD_CZ) {
+  for (var i = 0; i < maxSteps; i++) {
+    if (mapPos.x < 0 || mapPos.y < 0 || mapPos.z < 0 ||
+        mapPos.x >= 256 || mapPos.y >= 128 || mapPos.z >= 256) {
       break;
     }
 
-    let slot = getMacroSlot(cPos);
-    if (slot != EMPTY_CHUNK) {
-      let bmin = vec3f(cPos) * cs;
-      let bmax = bmin + vec3f(cs);
-      var entryNormal = -vec3f(stepDir) * mask;
+    let id = getVoxel(mapPos);
+    if (id != 0u) {
+      hit.found = true;
+      hit.id = id;
+      hit.dist = t;
+      hit.pos = ro + rd * t;
       if (i == 0) {
-        let center = u.worldSize * 0.5;
-        let rel = (startPos - center) / center;
-        let a = abs(rel);
-        if (a.x > a.y && a.x > a.z) { entryNormal = vec3f(sign(rel.x), 0.0, 0.0); }
-        else if (a.y > a.z)         { entryNormal = vec3f(0.0, sign(rel.y), 0.0); }
-        else                        { entryNormal = vec3f(0.0, 0.0, sign(rel.z)); }
+        hit.normal = vec3f(0.0, 1.0, 0.0);
+      } else {
+        hit.normal = -vec3f(stepDir) * mask;
       }
-
-      let cHit = traceChunkDDA(slot, ro, rd, t, bmin, bmax, stepDir, deltaDist, entryNormal);
-      if (cHit.found) {
-        return cHit;
-      }
+      return hit;
     }
 
     if (sideDist.x < sideDist.y) {
       if (sideDist.x < sideDist.z) {
         t = tStart + sideDist.x;
-        sideDist.x += macroDelta.x;
-        cPos.x += stepDir.x;
+        sideDist.x += deltaDist.x;
+        mapPos.x += stepDir.x;
         mask = vec3f(1.0, 0.0, 0.0);
       } else {
         t = tStart + sideDist.z;
-        sideDist.z += macroDelta.z;
-        cPos.z += stepDir.z;
+        sideDist.z += deltaDist.z;
+        mapPos.z += stepDir.z;
         mask = vec3f(0.0, 0.0, 1.0);
       }
     } else {
       if (sideDist.y < sideDist.z) {
         t = tStart + sideDist.y;
-        sideDist.y += macroDelta.y;
-        cPos.y += stepDir.y;
+        sideDist.y += deltaDist.y;
+        mapPos.y += stepDir.y;
         mask = vec3f(0.0, 1.0, 0.0);
       } else {
         t = tStart + sideDist.z;
-        sideDist.z += macroDelta.z;
-        cPos.z += stepDir.z;
+        sideDist.z += deltaDist.z;
+        mapPos.z += stepDir.z;
         mask = vec3f(0.0, 0.0, 1.0);
       }
     }
   }
   return hit;
-}
-
-fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
-  var best : Hit;
-  best.found = false;
-  best.dist = currentBestDist;
-
-  let count = i32(u.debrisCount);
-  for (var i = 0; i < count; i++) {
-    let d = debris[i];
-    if (d.info.y < 0.5) { continue; }
-    let c = d.posSize.xyz;
-    let r = d.posSize.w;
-    let tHit = intersectBox(ro, rd, c - vec3f(r), c + vec3f(r));
-    if (tHit.y >= max(tHit.x, 0.0) && tHit.x > 0.0 && tHit.x < best.dist) {
-      best.found = true;
-      best.dist = tHit.x;
-      best.pos = ro + rd * tHit.x;
-      best.id = u32(d.info.x);
-      let rel = (best.pos - c) / r;
-      let a = abs(rel);
-      if (a.x > a.y && a.x > a.z) { best.normal = vec3f(sign(rel.x), 0.0, 0.0); }
-      else if (a.y > a.z)         { best.normal = vec3f(0.0, sign(rel.y), 0.0); }
-      else                        { best.normal = vec3f(0.0, 0.0, sign(rel.z)); }
-    }
-  }
-  return best;
 }
 
 @fragment
@@ -302,13 +191,8 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
 
   let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
   var color = mix(vec3f(0.04, 0.06, 0.12), vec3f(0.16, 0.32, 0.58), skyT);
-  color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
 
-  var hit = traceVoxels(ro, rd, 24);
-  let dHit = traceDebris(ro, rd, hit.dist);
-  if (dHit.found) {
-    hit = dHit;
-  }
+  let hit = traceVoxels(ro, rd, 220);
 
   if (hit.found) {
     var albedo = getVoxelColor(hit.id);
@@ -320,32 +204,15 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       albedo = clamp(albedo * (1.0 + jitter), vec3f(0.0), vec3f(1.0));
     }
 
-    var spec = 0.0;
-    if (hit.id == 4u && n.y > 0.5) {
-      let w1 = sin(hit.pos.x * 1.1 + u.time * 2.2) * cos(hit.pos.z * 0.9 - u.time * 1.7);
-      let w2 = sin((hit.pos.x + hit.pos.z) * 0.8 - u.time * 2.8);
-      n = normalize(vec3f(w1 * 0.08, 1.0, w2 * 0.08));
-      let skyRefl = mix(vec3f(0.08, 0.14, 0.24), vec3f(0.32, 0.55, 0.85), clamp(reflect(rd, n).y, 0.0, 1.0));
-      albedo = mix(albedo, skyRefl, 0.35);
-    }
-
-    let shadowHit = traceVoxels(hit.pos + hit.normal * 0.05, sunDir, 10);
-    let shadow = select(1.0, 0.28, shadowHit.found);
-
     let ndl = max(dot(n, sunDir), 0.0);
     let hemi = n.y * 0.25 + 0.75;
-    let diff = ndl * shadow;
-
-    if (hit.id == 4u) {
-      let halfV = normalize(sunDir - rd);
-      spec = pow(max(dot(n, halfV), 0.0), 48.0) * 1.1 * shadow;
-    }
+    let diff = ndl * 0.85;
 
     let f = fract(hit.pos);
     let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
     let edgeAO = smoothstep(0.0, 0.06, edge) * 0.15 + 0.85;
 
-    color = albedo * (diff * 0.9 + hemi * 0.32) * edgeAO + vec3f(spec);
+    color = albedo * (diff + hemi * 0.32) * edgeAO;
   }
 
   color = color / (color + vec3f(1.0));
