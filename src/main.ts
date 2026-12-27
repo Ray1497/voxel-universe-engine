@@ -10,7 +10,6 @@ async function main() {
     return;
   }
 
-  // 自動對齊視窗解析度與裝置像素比 (DPR)
   const resize = () => {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
@@ -32,8 +31,7 @@ async function main() {
 
     const infoLine = document.createElement('div');
     if (hud) {
-      hud.innerHTML = '';
-      hud.appendChild(infoLine);
+      hud.prepend(infoLine);
     }
 
     const updateHud = () => {
@@ -48,16 +46,22 @@ async function main() {
     updateHud();
 
     const loop = (now: number) => {
-      frames++;
-      if (now - lastFpsTime >= 500) {
-        fps = Math.round((frames * 1000) / (now - lastFpsTime));
-        frames = 0;
-        lastFpsTime = now;
-        updateHud();
+      try {
+        frames++;
+        if (now - lastFpsTime >= 500) {
+          fps = Math.round((frames * 1000) / (now - lastFpsTime));
+          frames = 0;
+          lastFpsTime = now;
+          updateHud();
+        }
+        renderer.render(now * 0.001);
+        requestAnimationFrame(loop);
+      } catch (e) {
+        if (hud) {
+          hud.style.color = '#ff6b6b';
+          hud.innerHTML += `<br>[渲染中斷] ${e instanceof Error ? e.message : String(e)}`;
+        }
       }
-
-      renderer.render(now * 0.001);
-      requestAnimationFrame(loop);
     };
 
     requestAnimationFrame(loop);
