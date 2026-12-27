@@ -330,7 +330,14 @@ export class VoxelRenderer {
 
     // 直接從 SharedArrayBuffer 零拷貝讀取 Worker 最新算好的碎塊數量與座標
     const activeDebrisCount = Atomics.load(this.simHeader, 0);
-    device.queue.writeBuffer(this.debrisBuffer, 0, this.debrisGpuData);
+    // 修正後：
+    device.queue.writeBuffer(
+      this.debrisBuffer,
+      0,
+      this.debrisGpuData.buffer,
+      this.debrisGpuData.byteOffset,
+      this.debrisGpuData.byteLength
+    );
 
     const u = this.uniformData;
     u[0] = canvas.width;
