@@ -14,7 +14,7 @@ struct Uniforms {
 
 struct Debris {
   posSize : vec4f, // xyz = 中心座標, w = 半徑(大小)
-  meta    : vec4f, // x = 體素材質ID, y = 1.0表示啟用
+  info    : vec4f, // x = 體素材質ID, y = 1.0表示啟用
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
@@ -162,7 +162,7 @@ fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
   let count = i32(u.debrisCount);
   for (var i = 0; i < count; i++) {
     let d = debris[i];
-    if (d.meta.y < 0.5) { continue; }
+    if (d.info.y < 0.5) { continue; }
     let c = d.posSize.xyz;
     let r = d.posSize.w;
     let tHit = intersectBox(ro, rd, c - vec3f(r), c + vec3f(r));
@@ -170,7 +170,7 @@ fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
       best.found = true;
       best.dist = tHit.x;
       best.pos = ro + rd * tHit.x;
-      best.id = u32(d.meta.x);
+      best.id = u32(d.info.x);
       let rel = (best.pos - c) / r;
       let a = abs(rel);
       if (a.x > a.y && a.x > a.z) { best.normal = vec3f(sign(rel.x), 0.0, 0.0); }
