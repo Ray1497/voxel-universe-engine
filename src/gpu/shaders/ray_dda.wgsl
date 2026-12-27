@@ -12,6 +12,7 @@ struct Uniforms {
   pad4       : f32,
   worldSize  : vec3f, // 256.0, 128.0, 256.0
   pad5       : f32,
+  blast      : vec4f, // xyz = 爆炸位置, w = 火光強度
 };
 
 struct Debris {
@@ -384,7 +385,18 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
     let edgeAO = smoothstep(0.0, 0.06, edge) * 0.15 + 0.85;
 
-    let litColor = albedo * (diff * 0.92 + hemi * 0.30) * edgeAO + vec3f(spec);
+    var litColor = albedo * (diff * 0.92 + hemi * 0.30) * edgeAO + vec3f(spec);
+
+    // 動態爆炸火光點光源
+    if (u.blast.w > 0.01) {
+      let toBlast = u.blast.xyz - hit.pos;
+      let bDistSq = dot(toBlast, toBlast);
+      let bDist = sqrt(bDistSq);
+      let bDir = toBlast / max(bDist, 0.001);
+      let bNdl = max(dot(n, bDir), 0.0);
+      let atten = u.blast.w / (1.0 + bDistSq * 0.018);
+      litColor += albedo * vec3f(1.0, 0.58, 0.18) * (bNdl * 0.8 + 0.2) * atten * 4.5;
+    }
 
     // 遠景大氣霧氣：拉遠起始距離至 220 格、最高濃度 0.45，避免島嶼看起來像半透明
     let fogFactor = clamp((hit.dist - 220.0) / 320.0, 0.0, 0.45);
