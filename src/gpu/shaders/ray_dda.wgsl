@@ -1,7 +1,7 @@
 struct Uniforms {
   resolution : vec2f,
   time       : f32,
-  pad0       : f32,
+  debrisCount: f32,
   camPos     : vec3f,
   pad1       : f32,
   camRight   : vec3f,
@@ -12,14 +12,19 @@ struct Uniforms {
   gridSize   : f32,
 };
 
+struct Debris {
+  posSize : vec4f, // xyz = 中心座標, w = 半徑(大小)
+  meta    : vec4f, // x = 體素材質ID, y = 1.0表示啟用
+};
+
 @group(0) @binding(0) var<uniform> u : Uniforms;
 @group(0) @binding(1) var<storage, read> voxels : array<u32>;
+@group(0) @binding(2) var<storage, read> debris : array<Debris>;
 
 struct VSOut {
   @builtin(position) pos : vec4f,
 };
 
-// 全螢幕三角形技巧：不綁頂點緩衝區，直接生出蓋滿螢幕的三角形
 @vertex
 fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
   var pos = array<vec2f, 3>(
@@ -32,7 +37,6 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
   return out;
 }
 
-// 讀取體素 (0=空氣, 1=草地, 2=泥土, 3=岩石, 4=水, 5=樹幹, 6=樹葉)
 fn getVoxel(p : vec3i, s : i32) -> u32 {
   if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= s || p.y >= s || p.z >= s) {
     return 0u;
@@ -72,6 +76,7 @@ struct Hit {
 fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   var hit : Hit;
   hit.found = false;
+  hit.dist = 1e9;
 
   let s = i32(u.gridSize);
   let box = intersectBox(ro, rd, vec3f(0.0), vec3f(u.gridSize));
@@ -149,6 +154,34 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   return hit;
 }
 
+// 飛散碎塊的 AABB 射線檢測
+fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
+  var best : Hit;
+  best.found = false;
+  best.dist = currentBestDist;
+
+  let count = i32(u.debrisCount);
+  for (var i = 0; i < count; i++) {
+    let d = debris[i];
+    if (d.meta.y < 0.5) { continue; }
+    let c = d.posSize.xyz;
+    let r = d.posSize.w;
+    let tHit = intersectBox(ro, rd, c - vec3f(r), c + vec3f(r));
+    if (tHit.y >= max(tHit.x, 0.0) && tHit.x > 0.0 && tHit.x < best.dist) {
+      best.found = true;
+      best.dist = tHit.x;
+      best.pos = ro + rd * tHit.x;
+      best.id = u32(d.meta.x);
+      let rel = (best.pos - c) / r;
+      let a = abs(rel);
+      if (a.x > a.y && a.x > a.z) { best.normal = vec3f(sign(rel.x), 0.0, 0.0); }
+      else if (a.y > a.z)         { best.normal = vec3f(0.0, sign(rel.y), 0.0); }
+      else                        { best.normal = vec3f(0.0, 0.0, sign(rel.z)); }
+    }
+  }
+  return best;
+}
+
 @fragment
 fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   let uv = (fragCoord.xy / u.resolution) * 2.0 - 1.0;
@@ -159,7 +192,6 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   let rd = normalize(u.camFwd + sx * u.camRight * 0.65 + sy * u.camUp * 0.65);
   let ro = u.camPos;
 
-  // 太陽緩慢繞行，讓光影即時變化
   let sunAngle = u.time * 0.25 + 0.6;
   let sunDir = normalize(vec3f(cos(sunAngle) * 0.7, 0.8, sin(sunAngle) * 0.7));
 
@@ -167,7 +199,12 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   var color = mix(vec3f(0.05, 0.07, 0.12), vec3f(0.18, 0.35, 0.62), skyT);
   color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
 
-  let hit = traceVoxels(ro, rd, 128);
+  var hit = traceVoxels(ro, rd, 128);
+  let dHit = traceDebris(ro, rd, hit.dist);
+  if (dHit.found) {
+    hit = dHit;
+  }
+
   if (hit.found) {
     let albedo = getVoxelColor(hit.id);
     let shadowHit = traceVoxels(hit.pos + hit.normal * 0.02, sunDir, 64);
@@ -190,7 +227,6 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     color = albedo * (diff * 0.9 + hemi * 0.32) * edgeAO + vec3f(spec);
   }
 
-  // ACES 色調映射 + Gamma 校正
   color = color / (color + vec3f(1.0));
   color = pow(color, vec3f(1.0 / 2.2));
   return vec4f(color, 1.0);
