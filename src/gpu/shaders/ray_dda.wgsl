@@ -199,7 +199,7 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   var color = mix(vec3f(0.05, 0.07, 0.12), vec3f(0.18, 0.35, 0.62), skyT);
   color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
 
-  var hit = traceVoxels(ro, rd, 128);
+  var hit = traceVoxels(ro, rd, 256);
   let dHit = traceDebris(ro, rd, hit.dist);
   if (dHit.found) {
     hit = dHit;
