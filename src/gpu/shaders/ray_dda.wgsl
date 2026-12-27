@@ -53,6 +53,43 @@ fn hash3(p : vec3f) -> f32 {
   return fract((r.x + r.y) * r.z);
 }
 
+// 程序化星際背景：深空漸層 + 星雲色帶 + 閃爍星辰 + 太陽散射光暈
+fn getSpaceSky(rd : vec3f, sunDir : vec3f) -> vec3f {
+  let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
+  let horizonCol = vec3f(0.08, 0.13, 0.24);
+  let zenithCol  = vec3f(0.015, 0.025, 0.065);
+  var col = mix(horizonCol, zenithCol, pow(skyT, 0.75));
+
+  // 微微傾斜的銀河星雲色帶
+  let bandCoord = rd.y * 0.75 + rd.x * 0.45 - rd.z * 0.35;
+  let band = exp(-bandCoord * bandCoord * 14.0);
+  let nebulaWave = sin(rd.x * 5.0 + rd.z * 3.0) * 0.5 + 0.5;
+  let nebulaCol = mix(vec3f(0.08, 0.18, 0.36), vec3f(0.22, 0.10, 0.32), nebulaWave);
+  col += nebulaCol * band * 0.38;
+
+  // 遠方閃爍星空（雙層網格，避免規律感）
+  let starGrid1 = floor(rd * 180.0);
+  let s1 = hash3(starGrid1);
+  if (s1 > 0.9965) {
+    let twinkle = 0.65 + 0.35 * sin(u.time * 2.5 + s1 * 120.0);
+    let starTint = mix(vec3f(0.8, 0.9, 1.0), vec3f(1.0, 0.9, 0.75), fract(s1 * 73.1));
+    col += starTint * twinkle * (s1 - 0.9965) * 320.0;
+  }
+
+  let starGrid2 = floor(rd * 95.0 + vec3f(17.3));
+  let s2 = hash3(starGrid2);
+  if (s2 > 0.9978) {
+    col += vec3f(0.95, 0.97, 1.0) * 0.55;
+  }
+
+  // 太陽本體與大氣散射光暈
+  let sunDot = max(dot(rd, sunDir), 0.0);
+  col += vec3f(1.0, 0.82, 0.55) * pow(sunDot, 12.0) * 0.22;  // 大範圍暖色光暈
+  col += vec3f(1.0, 0.92, 0.75) * pow(sunDot, 128.0) * 0.9;  // 核心亮斑
+
+  return col;
+}
+
 fn getMacroSlot(c : vec3i) -> u32 {
   if (c.x < 0 || c.y < 0 || c.z < 0 || c.x >= WORLD_CX || c.y >= WORLD_CY || c.z >= WORLD_CZ) {
     return EMPTY_CHUNK;
@@ -111,7 +148,6 @@ fn traceChunkDDA(
   var hit : Hit;
   hit.found = false;
 
-  // 微調邊界偏移至 0.001，避免相鄰 Chunk 接縫處出現細線破圖
   let startPos = clamp(ro + rd * (tEntry + 0.001), bmin + vec3f(0.0001), bmax - vec3f(0.0001));
   var mapPos = vec3i(floor(startPos));
 
@@ -126,7 +162,6 @@ fn traceChunkDDA(
   var mask = vec3f(0.0);
   var t = tEntry;
 
-  // 完整對角線上限 96 步 (32 + 32 + 32)，避免斜視角提早 break 破圖
   for (var i = 0; i < 96; i++) {
     if (mapPos.x < cMin.x || mapPos.y < cMin.y || mapPos.z < cMin.z ||
         mapPos.x >= cMax.x || mapPos.y >= cMax.y || mapPos.z >= cMax.z) {
@@ -297,14 +332,12 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   let rd = normalize(u.camFwd + sx * u.camRight * 0.65 + sy * u.camUp * 0.65);
   let ro = u.camPos;
 
-  let sunAngle = u.time * 0.2 + 0.6;
-  let sunDir = normalize(vec3f(cos(sunAngle) * 0.7, 0.8, sin(sunAngle) * 0.7));
+  let sunAngle = u.time * 0.15 + 0.6;
+  let sunDir = normalize(vec3f(cos(sunAngle) * 0.72, 0.68, sin(sunAngle) * 0.72));
 
-  let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
-  var color = mix(vec3f(0.04, 0.06, 0.12), vec3f(0.16, 0.32, 0.58), skyT);
-  color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
+  let skyColor = getSpaceSky(rd, sunDir);
+  var color = skyColor;
 
-  // 拉高至 28 步，確保斜角最遠端的浮島也不會被截斷
   var hit = traceVoxels(ro, rd, 28);
   let dHit = traceDebris(ro, rd, hit.dist);
   if (dHit.found) {
@@ -326,12 +359,18 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       let w1 = sin(hit.pos.x * 1.1 + u.time * 2.2) * cos(hit.pos.z * 0.9 - u.time * 1.7);
       let w2 = sin((hit.pos.x + hit.pos.z) * 0.8 - u.time * 2.8);
       n = normalize(vec3f(w1 * 0.08, 1.0, w2 * 0.08));
-      let skyRefl = mix(vec3f(0.08, 0.14, 0.24), vec3f(0.32, 0.55, 0.85), clamp(reflect(rd, n).y, 0.0, 1.0));
-      albedo = mix(albedo, skyRefl, 0.35);
+      let skyRefl = getSpaceSky(reflect(rd, n), sunDir);
+      albedo = mix(albedo, skyRefl, 0.38);
     }
 
-    let shadowHit = traceVoxels(hit.pos + hit.normal * 0.05, sunDir, 10);
-    let shadow = select(1.0, 0.28, shadowHit.found);
+    // 效能優化：距離超過 140 格的遠景體素跳過二次陰影射線
+    var shadow = 1.0;
+    if (hit.dist < 140.0) {
+      let shadowHit = traceVoxels(hit.pos + hit.normal * 0.05, sunDir, 10);
+      if (shadowHit.found) {
+        shadow = 0.28;
+      }
+    }
 
     let ndl = max(dot(n, sunDir), 0.0);
     let hemi = n.y * 0.25 + 0.75;
@@ -346,7 +385,11 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
     let edgeAO = smoothstep(0.0, 0.06, edge) * 0.15 + 0.85;
 
-    color = albedo * (diff * 0.9 + hemi * 0.32) * edgeAO + vec3f(spec);
+    let litColor = albedo * (diff * 0.92 + hemi * 0.30) * edgeAO + vec3f(spec);
+
+    // 遠景大氣霧氣：平滑融進深空與星雲背景
+    let fogFactor = clamp((hit.dist - 90.0) / 180.0, 0.0, 0.85);
+    color = mix(litColor, skyColor, fogFactor * fogFactor);
   }
 
   color = color / (color + vec3f(1.0));
