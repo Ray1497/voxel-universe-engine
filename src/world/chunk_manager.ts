@@ -20,6 +20,10 @@ export class ChunkManager {
   private freeSlots: number[] = [];
   private activeCount = 0;
 
+  // Dirty Chunk 局部上傳追蹤
+  private dirtySlots = new Set<number>();
+  private macroDirty = false;
+
   private currentOriginCX: number | null = null;
   private currentOriginCZ: number | null = null;
 
@@ -49,6 +53,17 @@ export class ChunkManager {
     return cx + cy * WORLD_CHUNKS_X + cz * WORLD_CHUNKS_X * WORLD_CHUNKS_Y;
   }
 
+  /** 取得自上次同步以來有變動的 Chunk Slot，並重置髒標記 */
+  public consumeDirtyUpdates(): { macroDirty: boolean; dirtySlots: number[] } {
+    const updates = {
+      macroDirty: this.macroDirty,
+      dirtySlots: Array.from(this.dirtySlots),
+    };
+    this.macroDirty = false;
+    this.dirtySlots.clear();
+    return updates;
+  }
+
   public clearAll() {
     this.macroGrid.fill(EMPTY_CHUNK);
     this.freeSlots.length = 0;
@@ -56,6 +71,8 @@ export class ChunkManager {
       this.freeSlots.push(i);
     }
     this.activeCount = 0;
+    this.dirtySlots.clear();
+    this.macroDirty = true;
   }
 
   public getVoxel(wx: number, wy: number, wz: number): number {
@@ -99,7 +116,9 @@ export class ChunkManager {
       slot = this.freeSlots.pop()!;
       this.macroGrid[mIdx] = slot;
       this.activeCount++;
+      this.macroDirty = true;
       this.chunkPool.fill(0, slot * CHUNK_VOXEL_COUNT, (slot + 1) * CHUNK_VOXEL_COUNT);
+      this.dirtySlots.add(slot);
     }
 
     const lx = wx & 31;
@@ -108,6 +127,7 @@ export class ChunkManager {
     const pIdx = slot * CHUNK_VOXEL_COUNT + lx + ly * CHUNK_SIZE + lz * CHUNK_SIZE * CHUNK_SIZE;
     if (this.chunkPool[pIdx] === id) return false;
     this.chunkPool[pIdx] = id;
+    this.dirtySlots.add(slot);
     return true;
   }
 
@@ -125,7 +145,7 @@ export class ChunkManager {
   /** 在指定局部座標種一棵體素小樹 (樹幹=5, 樹葉=6) */
   private placeTree(x: number, baseY: number, z: number, height: number) {
     for (let y = 1; y <= height; y++) {
-      this.setVoxelInternal(x, baseY + y, z, 5); // 樹幹
+      this.setVoxelInternal(x, baseY + y, z, 5);
     }
     const crownY = baseY + height;
     for (let dy = -1; dy <= 2; dy++) {
@@ -134,7 +154,108 @@ export class ChunkManager {
         for (let dx = -r; dx <= r; dx++) {
           if (Math.abs(dx) === 2 && Math.abs(dz) === 2 && dy === -1) continue;
           if (dy === 2 && Math.abs(dx) + Math.abs(dz) > 1) continue;
-          this.setVoxelInternal(x + dx, crownY + dy, z + dz, 6); // 樹葉
+          this.setVoxelInternal(x + dx, crownY + dy, z + dz, 6);
+        }
+      }
+    }
+  }
+
+  /** 在全域 (128, 128) 生成測試地標：三層石造觀測塔 + 雙柱石橋 + 運河 */
+  private placeTestLandmarks(worldMinX: number, worldMinZ: number) {
+    const maxW = WORLD_CHUNKS_X * CHUNK_SIZE;
+    const maxD = WORLD_CHUNKS_Z * CHUNK_SIZE;
+
+    const setGlobal = (gx: number, gy: number, gz: number, id: number) => {
+      const lx = gx - worldMinX;
+      const lz = gz - worldMinZ;
+      if (lx < 0 || lx >= maxW || lz < 0 || lz >= maxD) return;
+      this.setVoxelInternal(lx, gy, lz, id);
+    };
+
+    // 若整個地標區都不在目前視窗內就跳過
+    if (
+      152 < worldMinX || 104 >= worldMinX + maxW ||
+      142 < worldMinZ || 114 >= worldMinZ + maxD
+    ) {
+      return;
+    }
+
+    // 1. 平整基座平台 (gx: 104..152, gz: 114..142, topY = 14)
+    for (let gz = 114; gz <= 142; gz++) {
+      for (let gx = 104; gx <= 152; gx++) {
+        const isCanal = gx >= 123 && gx <= 133 && gz >= 120 && gz <= 136;
+        if (isCanal) {
+          for (let y = 6; y <= 9; y++) setGlobal(gx, y, gz, 3);
+          for (let y = 10; y <= 12; y++) setGlobal(gx, y, gz, 4); // 運河水
+          continue;
+        }
+        for (let y = 6; y <= 13; y++) setGlobal(gx, y, gz, 3);
+        setGlobal(gx, 14, gz, 1); // 草地表面
+      }
+    }
+
+    // 2. 雙柱石橋（橋墩 gx: 120..122 與 134..136，跨距 11 格，搭配 maxCantilever=5）
+    for (let gz = 126; gz <= 130; gz++) {
+      for (let y = 9; y <= 19; y++) {
+        for (let gx = 120; gx <= 122; gx++) setGlobal(gx, y, gz, 3);
+        for (let gx = 134; gx <= 136; gx++) setGlobal(gx, y, gz, 3);
+      }
+    }
+    // 橋面石板 (y=20)、木質橋道 (y=21) 與石護欄
+    for (let gx = 118; gx <= 138; gx++) {
+      for (let gz = 126; gz <= 130; gz++) {
+        setGlobal(gx, 20, gz, 3);
+        if (gz === 126 || gz === 130) {
+          setGlobal(gx, 21, gz, 3);
+          if ((gx - 121) % 4 === 0) setGlobal(gx, 22, gz, 3);
+        } else {
+          setGlobal(gx, 21, gz, 5);
+        }
+      }
+    }
+
+    // 3. 右側階梯引道 (gx: 139..144)
+    for (let i = 0; i < 6; i++) {
+      const gx = 139 + i;
+      const top = 19 - i;
+      for (let gz = 126; gz <= 130; gz++) {
+        for (let y = 14; y <= top; y++) {
+          const isDeck = y === top && gz >= 127 && gz <= 129;
+          setGlobal(gx, y, gz, isDeck ? 5 : 3);
+        }
+      }
+    }
+
+    // 4. 左側三層石造觀測塔 (中心 114, 128；範圍 gx: 111..117, gz: 125..131)
+    const tcx = 114;
+    const tcz = 128;
+    for (let dz = -3; dz <= 3; dz++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const gx = tcx + dx;
+        const gz = tcz + dz;
+        const onWall = Math.abs(dx) === 3 || Math.abs(dz) === 3;
+        const isOpening = dx === 0 || dz === 0;
+
+        setGlobal(gx, 14, gz, 3); // 塔基
+
+        for (let y = 15; y <= 32; y++) {
+          const isFloor = y === 20 || y === 26 || y === 32;
+          if (isFloor) {
+            setGlobal(gx, y, gz, 3);
+          } else if (onWall) {
+            const isDoorHeight =
+              (y >= 15 && y <= 18) ||
+              (y >= 21 && y <= 24) ||
+              (y >= 27 && y <= 30);
+            if (!(isOpening && isDoorHeight)) {
+              setGlobal(gx, y, gz, 3);
+            }
+          }
+        }
+
+        // 頂樓垛口
+        if (onWall && ((dx + dz) & 1) === 0) {
+          setGlobal(gx, 33, gz, 3);
         }
       }
     }
@@ -154,6 +275,9 @@ export class ChunkManager {
     const worldMinZ = originCZ * CHUNK_SIZE;
     const worldMaxX = worldMinX + WORLD_CHUNKS_X * CHUNK_SIZE;
     const worldMaxZ = worldMinZ + WORLD_CHUNKS_Z * CHUNK_SIZE;
+
+    // 先生成測試地標，確保不受隨機島嶼擠佔 Chunk 配額
+    this.placeTestLandmarks(worldMinX, worldMinZ);
 
     const minCellX = Math.floor((worldMinX - 48) / cellSize);
     const maxCellX = Math.floor((worldMaxX + 48) / cellSize);
@@ -183,13 +307,16 @@ export class ChunkManager {
 
         for (let z = minZ; z <= maxZ; z++) {
           for (let x = minX; x <= maxX; x++) {
+            const wx = worldMinX + x;
+            const wz = worldMinZ + z;
+            // 避開測試地標區域
+            if (wx >= 104 && wx <= 152 && wz >= 114 && wz <= 142) continue;
+
             const dx = x - localCX;
             const dz = z - localCZ;
             const d = Math.hypot(dx, dz) / r;
             if (d >= 1.0) continue;
 
-            const wx = worldMinX + x;
-            const wz = worldMinZ + z;
             const wave = Math.sin(wx * 0.14) * Math.cos(wz * 0.14) * 3.5;
             const topY = Math.floor((1.0 - d * d) * h + wave + baseY);
             const bottomY = Math.max(2, Math.floor(baseY - (1.0 - d * d) * 6));
@@ -205,8 +332,12 @@ export class ChunkManager {
               for (let y = topY + 1; y <= baseY + 2; y++) {
                 this.setVoxelInternal(x, y, z, 4);
               }
-            } else if (d < 0.72 && topY >= baseY + 3 && hash2D(wx * 3, wz * 3) > 0.968) {
-              // 在島嶼高處草地稀疏地長出體素樹木
+            } else if (
+              d < 0.72 &&
+              topY >= baseY + 3 &&
+              !(wx >= 102 && wx <= 154 && wz >= 112 && wz <= 144) &&
+              hash2D(wx * 3, wz * 3) > 0.968
+            ) {
               const treeH = 4 + Math.floor(hash2D(wx + 19, wz - 23) * 3);
               this.placeTree(x, topY, z, treeH);
             }
