@@ -68,6 +68,19 @@ type CollapseNode = {
   exposed: boolean;
 };
 
+type ClusterSpawn = {
+  cx: number;
+  cy: number;
+  cz: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  avx: number;
+  avy: number;
+  avz: number;
+  blocks: Array<{ ox: number; oy: number; oz: number; id: number }>;
+};
+
 const WORLD_W = WORLD_CHUNKS_X * CHUNK_SIZE; // 256
 const WORLD_H = WORLD_CHUNKS_Y * CHUNK_SIZE; // 128
 const WORLD_D = WORLD_CHUNKS_Z * CHUNK_SIZE; // 256
@@ -580,6 +593,7 @@ export class VoxelRenderer {
     const rSq = radius * radius;
     let changed = false;
     const newParticles: DebrisSpawn[] = [];
+    const newClusters: ClusterSpawn[] = [];
 
     for (let z = Math.max(0, hz - rCeil); z <= Math.min(WORLD_D - 1, hz + rCeil); z++) {
       for (let y = Math.max(0, hy - rCeil); y <= Math.min(WORLD_H - 1, hy + rCeil); y++) {
@@ -688,20 +702,25 @@ export class VoxelRenderer {
       }
 
       const totalBudget = Math.max(0, MAX_DEBRIS - newParticles.length);
+      let clusterBlockBudget = totalBudget;
       for (const { nodes, surface } of surfaces) {
-        if (surface.length === 0 || totalSurface === 0) continue;
+        if (surface.length === 0 || totalSurface === 0 || clusterBlockBudget <= 0) continue;
 
+        // 用完整群組（含內部體素）計算真實 3D 質心
         let sumX = 0;
+        let sumY = 0;
         let sumZ = 0;
         for (const it of nodes) {
-          sumX += it.x;
-          sumZ += it.z;
+          sumX += it.x + 0.5;
+          sumY += it.y + 0.5;
+          sumZ += it.z + 0.5;
         }
         const cx = sumX / nodes.length;
+        const cy = sumY / nodes.length;
         const cz = sumZ / nodes.length;
 
-        let tx = hx - cx;
-        let tz = hz - cz;
+        let tx = hx + 0.5 - cx;
+        let tz = hz + 0.5 - cz;
         if (Math.hypot(tx, tz) < 0.8) {
           tx = rd[0];
           tz = rd[2];
@@ -710,32 +729,38 @@ export class VoxelRenderer {
         tx /= tLen;
         tz /= tLen;
 
-        const remaining = Math.max(0, MAX_DEBRIS - newParticles.length);
         const quota = Math.min(
-          remaining,
+          clusterBlockBudget,
           Math.max(1, Math.ceil((totalBudget * surface.length) / totalSurface))
         );
         const step = surface.length > quota ? surface.length / quota : 1;
+        const blocks: ClusterSpawn['blocks'] = [];
 
         for (let i = 0; i < quota && Math.floor(i * step) < surface.length; i++) {
           const it = surface[Math.floor(i * step)];
-          const hRel = Math.max(0, it.y - hy);
-          const sideOffset = (it.x - cx) * tx + (it.z - cz) * tz;
-
-          newParticles.push({
-            x: it.x + 0.5,
-            y: it.y + 0.5,
-            z: it.z + 0.5,
-            vx: tx * (0.8 + hRel * 0.16),
-            vy: -1.5 - Math.max(0, sideOffset) * 0.22,
-            vz: tz * (0.8 + hRel * 0.16),
-            size: 0.49,
+          blocks.push({
+            ox: it.x + 0.5 - cx,
+            oy: it.y + 0.5 - cy,
+            oz: it.z + 0.5 - cz,
             id: it.id,
-            life: 3.0,
-            // 沿 up × tipDir = (tz, 0, -tx) 軸給一點傾倒旋轉
-            avx: tz * 0.9,
-            avy: 0,
-            avz: -tx * 0.9,
+          });
+        }
+
+        if (blocks.length > 0) {
+          clusterBlockBudget -= blocks.length;
+          const tipRate = Math.min(1.6, 0.55 + Math.max(0, cy - hy) * 0.04);
+          newClusters.push({
+            cx,
+            cy,
+            cz,
+            vx: tx * 1.1,
+            vy: -0.6,
+            vz: tz * 1.1,
+            // 繞 (tz, 0, -tx) 軸傾倒，讓頂端朝向爆破缺口 (tx, 0, tz)
+            avx: tz * tipRate,
+            avy: (Math.random() - 0.5) * 0.15,
+            avz: -tx * tipRate,
+            blocks,
           });
         }
       }
@@ -747,6 +772,9 @@ export class VoxelRenderer {
 
     if (newParticles.length > 0) {
       this.worker.postMessage({ type: 'spawn', particles: newParticles });
+    }
+    if (newClusters.length > 0) {
+      this.worker.postMessage({ type: 'spawn_cluster', clusters: newClusters });
     }
   }
 
@@ -764,8 +792,9 @@ export class VoxelRenderer {
     if (this.hudCoordEl && timeSec - this.lastHudUpdate > 0.1) {
       this.lastHudUpdate = timeSec;
       const tick = Atomics.load(this.simHeader, 1);
+      const clusterCount = Atomics.load(this.simHeader, 2);
       const wasmStatus = this.wasmPhysics ? 'WASM:ON' : 'WASM:OFF';
-      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Debris: ${clampedCount} | Tick: ${tick} | ${wasmStatus}`;
+      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Clusters: ${clusterCount} | Debris: ${clampedCount} | Tick: ${tick} | ${wasmStatus}`;
     }
 
     // 只上傳活躍碎塊區段，且不需要再於 CPU 計算 Global AABB
@@ -824,7 +853,7 @@ export class VoxelRenderer {
     pass.setBindGroup(0, this.bindGroup);
     pass.draw(3);
 
-    // Pass 2：硬體 Instanced Cube 渲染旋轉碎塊（自動對齊深度緩衝）
+    // Pass 2：硬體 Instanced Cube 渲染旋轉碎塊與剛體群組（自動對齊深度緩衝）
     if (clampedCount > 0) {
       pass.setPipeline(this.debrisPipeline);
       pass.setBindGroup(0, this.debrisBindGroup);
