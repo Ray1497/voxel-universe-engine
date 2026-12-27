@@ -51,8 +51,10 @@ export class VoxelRenderer {
   private hudCoordEl: HTMLElement | null = null;
   private lastHudUpdate = 0;
 
-  // 對應 WGSL Uniforms: 24 floats (96 bytes)
-  private uniformData = new Float32Array(24);
+  // 對應 WGSL Uniforms: 28 floats (112 bytes)
+  private uniformData = new Float32Array(28);
+  private blastPos: [number, number, number] = [0, 0, 0];
+  private blastIntensity = 0;
 
   private yaw = 0.7;
   private pitch = 0.48;
@@ -92,7 +94,7 @@ export class VoxelRenderer {
     this.chunks.generateArchipelago();
     this.voxelCount = WORLD_W * WORLD_H * WORLD_D;
 
-    // 2. 初始化 SharedArrayBuffer 與物理 Worker（改傳真實的 macroGrid + chunkPool）
+    // 2. 初始化 SharedArrayBuffer 與物理 Worker（傳入真實的 macroGrid + chunkPool）
     const { voxelSab, debrisSab, headerSab } = createSharedSimBuffers(16);
     this.debrisGpuData = new Float32Array(debrisSab);
     this.simHeader = new Int32Array(headerSab);
@@ -283,6 +285,9 @@ export class VoxelRenderer {
     if (!hit) return;
 
     const [hx, hy, hz] = hit;
+    this.blastPos = [hx + 0.5, hy + 0.5, hz + 0.5];
+    this.blastIntensity = 1.0;
+
     const rCeil = Math.ceil(radius);
     const rSq = radius * radius;
     let changed = false;
@@ -364,6 +369,11 @@ export class VoxelRenderer {
       this.debrisGpuData.byteLength
     );
 
+    // 每幀衰減爆炸火光
+    if (this.blastIntensity > 0) {
+      this.blastIntensity = Math.max(0, this.blastIntensity - 0.06);
+    }
+
     const u = this.uniformData;
     u[0] = canvas.width;
     u[1] = canvas.height;
@@ -374,6 +384,10 @@ export class VoxelRenderer {
     u[12] = camUp[0]; u[13] = camUp[1]; u[14] = camUp[2];
     u[16] = camFwd[0]; u[17] = camFwd[1]; u[18] = camFwd[2];
     u[20] = WORLD_W; u[21] = WORLD_H; u[22] = WORLD_D;
+    u[24] = this.blastPos[0];
+    u[25] = this.blastPos[1];
+    u[26] = this.blastPos[2];
+    u[27] = this.blastIntensity;
 
     device.queue.writeBuffer(this.uniformBuffer, 0, u);
 
