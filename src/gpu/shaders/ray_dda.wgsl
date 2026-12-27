@@ -154,7 +154,6 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   return hit;
 }
 
-// 飛散碎塊的 AABB 射線檢測
 fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
   var best : Hit;
   best.found = false;
@@ -207,7 +206,7 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
 
   if (hit.found) {
     let albedo = getVoxelColor(hit.id);
-    let shadowHit = traceVoxels(hit.pos + hit.normal * 0.02, sunDir, 64);
+    let shadowHit = traceVoxels(hit.pos + hit.normal * 0.02, sunDir, 128);
     let shadow = select(1.0, 0.25, shadowHit.found);
 
     let ndl = max(dot(hit.normal, sunDir), 0.0);
