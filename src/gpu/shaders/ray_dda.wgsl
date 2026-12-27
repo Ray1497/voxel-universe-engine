@@ -127,12 +127,22 @@ fn intersectBox(ro : vec3f, rd : vec3f, bmin : vec3f, bmax : vec3f) -> vec2f {
   return vec2f(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
 }
 
+fn intersectBoxFast(ro : vec3f, invD : vec3f, bmin : vec3f, bmax : vec3f) -> vec2f {
+  let t0 = (bmin - ro) * invD;
+  let t1 = (bmax - ro) * invD;
+  let tmin = min(t0, t1);
+  let tmax = max(t0, t1);
+  return vec2f(max(max(tmin.x, tmin.y), tmin.z), min(min(tmax.x, tmax.y), tmax.z));
+}
+
 struct Hit {
-  found  : bool,
-  id     : u32,
-  normal : vec3f,
-  pos    : vec3f,
-  dist   : f32,
+  found    : bool,
+  id       : u32,
+  normal   : vec3f,
+  pos      : vec3f,
+  dist     : f32,
+  isDebris : bool,
+  edgeDist : f32,
 };
 
 fn traceChunkDDA(
@@ -300,24 +310,39 @@ fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
   var best : Hit;
   best.found = false;
   best.dist = currentBestDist;
+  best.isDebris = false;
+  best.edgeDist = 0.5;
 
-  let count = i32(u.debrisCount);
+  // 將除法提到迴圈外，避免每個碎塊重複算 1.0 / rd
+  let safeSign = select(vec3f(1.0), vec3f(-1.0), rd < vec3f(0.0));
+  let safeRd = select(rd, safeSign * 1e-6, abs(rd) < vec3f(1e-6));
+  let invD = 1.0 / safeRd;
+
+  let count = min(i32(u.debrisCount), i32(arrayLength(&debris)));
   for (var i = 0; i < count; i++) {
     let d = debris[i];
-    if (d.info.y < 0.5) { continue; }
-    let c = d.posSize.xyz;
     let r = d.posSize.w;
-    let tHit = intersectBox(ro, rd, c - vec3f(r), c + vec3f(r));
+    if (d.info.y < 0.5 || r <= 0.001) { continue; }
+    let c = d.posSize.xyz;
+    let tHit = intersectBoxFast(ro, invD, c - vec3f(r), c + vec3f(r));
     if (tHit.y >= max(tHit.x, 0.0) && tHit.x > 0.0 && tHit.x < best.dist) {
       best.found = true;
       best.dist = tHit.x;
       best.pos = ro + rd * tHit.x;
       best.id = u32(d.info.x);
+      best.isDebris = true;
       let rel = (best.pos - c) / r;
       let a = abs(rel);
-      if (a.x > a.y && a.x > a.z) { best.normal = vec3f(sign(rel.x), 0.0, 0.0); }
-      else if (a.y > a.z)         { best.normal = vec3f(0.0, sign(rel.y), 0.0); }
-      else                        { best.normal = vec3f(0.0, 0.0, sign(rel.z)); }
+      if (a.x > a.y && a.x > a.z) {
+        best.normal = vec3f(sign(rel.x), 0.0, 0.0);
+        best.edgeDist = (1.0 - max(a.y, a.z)) * 0.5;
+      } else if (a.y > a.z) {
+        best.normal = vec3f(0.0, sign(rel.y), 0.0);
+        best.edgeDist = (1.0 - max(a.x, a.z)) * 0.5;
+      } else {
+        best.normal = vec3f(0.0, 0.0, sign(rel.z));
+        best.edgeDist = (1.0 - max(a.x, a.y)) * 0.5;
+      }
     }
   }
   return best;
@@ -349,14 +374,14 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     var albedo = getVoxelColor(hit.id);
     var n = hit.normal;
 
-    if (hit.id != 4u) {
+    if (hit.id != 4u && !hit.isDebris) {
       let cell = floor(hit.pos - n * 0.01);
       let jitter = (hash3(cell) - 0.5) * 0.14;
       albedo = clamp(albedo * (1.0 + jitter), vec3f(0.0), vec3f(1.0));
     }
 
     var spec = 0.0;
-    if (hit.id == 4u && n.y > 0.5) {
+    if (hit.id == 4u && !hit.isDebris && n.y > 0.5) {
       let w1 = sin(hit.pos.x * 1.1 + u.time * 2.2) * cos(hit.pos.z * 0.9 - u.time * 1.7);
       let w2 = sin((hit.pos.x + hit.pos.z) * 0.8 - u.time * 2.8);
       n = normalize(vec3f(w1 * 0.08, 1.0, w2 * 0.08));
@@ -381,8 +406,13 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       spec = pow(max(dot(n, halfV), 0.0), 48.0) * 1.1 * shadow;
     }
 
-    let f = fract(hit.pos);
-    let edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
+    var edge : f32;
+    if (hit.isDebris) {
+      edge = hit.edgeDist;
+    } else {
+      let f = fract(hit.pos);
+      edge = min(min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)), min(f.z, 1.0 - f.z));
+    }
     let edgeAO = smoothstep(0.0, 0.06, edge) * 0.15 + 0.85;
 
     var litColor = albedo * (diff * 0.92 + hemi * 0.30) * edgeAO + vec3f(spec);
