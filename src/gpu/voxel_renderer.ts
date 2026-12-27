@@ -37,7 +37,7 @@ export class VoxelRenderer {
 
   private yaw = 0.7;
   private pitch = 0.5;
-  private dist = 54;
+  private dist = 105;
   private dragging = false;
   private moved = false;
   private lastX = 0;
@@ -110,7 +110,7 @@ export class VoxelRenderer {
     canvas.addEventListener(
       'wheel',
       (e) => {
-        this.dist = Math.max(12, Math.min(120, this.dist + e.deltaY * 0.05));
+        this.dist = Math.max(20, Math.min(220, this.dist + e.deltaY * 0.1));
       },
       { passive: true }
     );
@@ -134,7 +134,7 @@ export class VoxelRenderer {
     return this.voxels[x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE];
   }
 
-  private raycastVoxel(ro: number[], rd: number[], maxSteps = 128): [number, number, number] | null {
+  private raycastVoxel(ro: number[], rd: number[], maxSteps = 256): [number, number, number] | null {
     const invD = rd.map((c) => 1 / (Math.abs(c) < 1e-6 ? 1e-6 : c));
     let tmin = -Infinity;
     let tmax = Infinity;
@@ -195,7 +195,7 @@ export class VoxelRenderer {
       camFwd[2] + sx * camRight[2] * 0.65 + sy * camUp[2] * 0.65,
     ]);
 
-    const hit = this.raycastVoxel(camPos, rd);
+    const hit = this.raycastVoxel(camPos, rd, 256);
     if (!hit) return;
 
     const [hx, hy, hz] = hit;
@@ -214,7 +214,6 @@ export class VoxelRenderer {
               this.voxels[idx] = 0;
               changed = true;
 
-              // 生成帶爆炸初速度的碎塊粒子
               if (this.debrisPool.length < MAX_DEBRIS && Math.random() < 0.7) {
                 const len = Math.hypot(dx, dy, dz) || 1;
                 this.debrisPool.push({
@@ -256,7 +255,6 @@ export class VoxelRenderer {
 
       p.vy += gravity * dt;
 
-      // Y 軸移動與體素地面碰撞彈跳
       const nextY = p.y + p.vy * dt;
       if (this.getVoxel(Math.floor(p.x), Math.floor(nextY - p.size), Math.floor(p.z)) !== 0) {
         p.vy = -p.vy * 0.45;
@@ -266,7 +264,6 @@ export class VoxelRenderer {
         p.y = nextY;
       }
 
-      // X/Z 軸移動與側邊碰撞
       const nextX = p.x + p.vx * dt;
       if (this.getVoxel(Math.floor(nextX), Math.floor(p.y), Math.floor(p.z)) !== 0) {
         p.vx = -p.vx * 0.5;
@@ -286,13 +283,12 @@ export class VoxelRenderer {
 
     this.debrisPool = active;
 
-    // 寫入 GPU Buffer
     const d = this.debrisGpuData;
     for (let i = 0; i < MAX_DEBRIS; i++) {
       const base = i * 8;
       if (i < active.length) {
         const p = active[i];
-        const fade = Math.min(1, p.life); // 快消失時縮小
+        const fade = Math.min(1, p.life);
         d[base + 0] = p.x;
         d[base + 1] = p.y;
         d[base + 2] = p.z;
