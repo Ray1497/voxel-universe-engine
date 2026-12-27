@@ -1,4 +1,4 @@
-export const MAX_DEBRIS = 64;
+export const MAX_DEBRIS = 256;
 
 // 每個碎片在 GPU / SharedArrayBuffer 佔用 8 個 float32 (32 bytes):
 // [0..2]: x, y, z  | [3]: size * fade
