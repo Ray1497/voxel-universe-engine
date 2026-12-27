@@ -10,10 +10,16 @@ async function main() {
     return;
   }
 
+  // 動態解析度縮放 (Dynamic Resolution Scaling) 設定
+  let resScale = 1.0;
+  const MIN_SCALE = 0.55;
+  const MAX_SCALE = 1.0;
+
   const resize = () => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
-    canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+    const effectiveDpr = baseDpr * resScale;
+    canvas.width = Math.max(1, Math.floor(window.innerWidth * effectiveDpr));
+    canvas.height = Math.max(1, Math.floor(window.innerHeight * effectiveDpr));
     canvas.style.width = `${window.innerWidth}px`;
     canvas.style.height = `${window.innerHeight}px`;
   };
@@ -36,6 +42,7 @@ async function main() {
     let frames = 0;
     let lastFpsTime = performance.now();
     let fps = 0;
+    let stableHighCount = 0;
 
     const infoLine = document.createElement('div');
     if (hud) {
@@ -44,9 +51,10 @@ async function main() {
 
     const updateHud = () => {
       const adapterName = (gpu.adapter as any)?.info?.vendor || 'WebGPU';
+      const pct = Math.round(resScale * 100);
       infoLine.innerHTML = [
         `[WebGPU + WGSL 零依賴光線追蹤微體素]`,
-        `GPU: ${adapterName} | SAB: ${sabOk ? '✅' : '❌'}`,
+        `GPU: ${adapterName} | SAB: ${sabOk ? '✅' : '❌'} | RES: ${pct}%`,
         `體素: 256×128×256 (${renderer.voxelCount.toLocaleString()}) | FPS: ${fps}`,
         `操作: 拖曳旋轉視角 | 滾輪縮放 | 點擊炸毀`,
       ].join('<br>');
@@ -56,10 +64,27 @@ async function main() {
     const loop = (now: number) => {
       try {
         frames++;
-        if (now - lastFpsTime >= 500) {
+        if (now - lastFpsTime >= 600) {
           fps = Math.round((frames * 1000) / (now - lastFpsTime));
           frames = 0;
           lastFpsTime = now;
+
+          // 自動調整內部解析度倍率：低於 24 FPS 降解析度保流暢，穩定高於 45 FPS 再拉回
+          if (fps > 0 && fps < 24 && resScale > MIN_SCALE) {
+            resScale = Math.max(MIN_SCALE, Math.round((resScale - 0.1) * 100) / 100);
+            stableHighCount = 0;
+            resize();
+          } else if (fps >= 45 && resScale < MAX_SCALE) {
+            stableHighCount++;
+            if (stableHighCount >= 2) {
+              resScale = Math.min(MAX_SCALE, Math.round((resScale + 0.05) * 100) / 100);
+              stableHighCount = 0;
+              resize();
+            }
+          } else {
+            stableHighCount = 0;
+          }
+
           updateHud();
         }
         renderer.render(now * 0.001);
