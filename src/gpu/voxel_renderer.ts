@@ -7,7 +7,11 @@ import {
   WORLD_CHUNKS_Y,
   WORLD_CHUNKS_Z,
 } from '../world/chunk_manager';
-import { createSharedSimBuffers, MAX_DEBRIS } from '../sim/shared_state';
+import {
+  createSharedSimBuffers,
+  DEBRIS_STRIDE_FLOATS,
+  MAX_DEBRIS,
+} from '../sim/shared_state';
 import {
   createWorldPos,
   formatWorldPos,
@@ -66,8 +70,8 @@ export class VoxelRenderer {
   private hudCoordEl: HTMLElement | null = null;
   private lastHudUpdate = 0;
 
-  // 對應 WGSL Uniforms: 28 floats (112 bytes)
-  private uniformData = new Float32Array(28);
+  // 對應 WGSL Uniforms: 36 floats (144 bytes，含 debrisMin / debrisMax)
+  private uniformData = new Float32Array(36);
   private blastPos: [number, number, number] = [0, 0, 0];
   private blastIntensity = 0;
 
@@ -485,9 +489,10 @@ export class VoxelRenderer {
                   vx: (dx / len) * (5 + Math.random() * 8) + (Math.random() - 0.5) * 4,
                   vy: Math.max(3, (dy / len) * 8 + 8 + Math.random() * 6),
                   vz: (dz / len) * (5 + Math.random() * 8) + (Math.random() - 0.5) * 4,
-                  size: 0.4 + Math.random() * 0.3,
+                  // Shader 以 size 當半徑：實際邊長 0.44 ~ 0.72 格
+                  size: 0.22 + Math.random() * 0.14,
                   id: matId,
-                  life: 2.5 + Math.random() * 2.0,
+                  life: 2.2 + Math.random() * 1.3,
                 });
               }
             }
@@ -587,9 +592,10 @@ export class VoxelRenderer {
             vx: tx * (0.8 + hRel * 0.16),
             vy: -1.5 - Math.max(0, sideOffset) * 0.22,
             vz: tz * (0.8 + hRel * 0.16),
-            size: 0.98, // 若發現跟地形重疊閃爍再調回 0.9
+            // Shader 以 size 當半徑：0.49 => 實際邊長 0.98 格
+            size: 0.49,
             id: it.id,
-            life: 4.5,
+            life: 3.0,
           });
         }
       }
@@ -619,14 +625,42 @@ export class VoxelRenderer {
       this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Tick: ${tick} | ${wasmStatus}`;
     }
 
+    // 計算碎塊群外包圍盒（Global AABB），讓 GPU 可跳過沒對準碎塊區的像素
     const activeDebrisCount = Atomics.load(this.simHeader, 0);
-    device.queue.writeBuffer(
-      this.debrisBuffer,
-      0,
-      this.debrisGpuData.buffer,
-      this.debrisGpuData.byteOffset,
-      this.debrisGpuData.byteLength
-    );
+    const clampedCount = Math.min(Math.max(activeDebrisCount, 0), MAX_DEBRIS);
+    let dMinX = 1e9, dMinY = 1e9, dMinZ = 1e9;
+    let dMaxX = -1e9, dMaxY = -1e9, dMaxZ = -1e9;
+
+    if (clampedCount > 0) {
+      for (let i = 0; i < clampedCount; i++) {
+        const base = i * DEBRIS_STRIDE_FLOATS;
+        if (this.debrisGpuData[base + 5] < 0.5) continue;
+        const r = this.debrisGpuData[base + 3];
+        if (r <= 0.001) continue;
+        const x = this.debrisGpuData[base + 0];
+        const y = this.debrisGpuData[base + 1];
+        const z = this.debrisGpuData[base + 2];
+        if (x - r < dMinX) dMinX = x - r;
+        if (y - r < dMinY) dMinY = y - r;
+        if (z - r < dMinZ) dMinZ = z - r;
+        if (x + r > dMaxX) dMaxX = x + r;
+        if (y + r > dMaxY) dMaxY = y + r;
+        if (z + r > dMaxZ) dMaxZ = z + r;
+      }
+
+      device.queue.writeBuffer(
+        this.debrisBuffer,
+        0,
+        this.debrisGpuData.buffer,
+        this.debrisGpuData.byteOffset,
+        clampedCount * DEBRIS_STRIDE_FLOATS * 4
+      );
+    }
+
+    if (dMinX > dMaxX) {
+      dMinX = 0; dMinY = 0; dMinZ = 0;
+      dMaxX = -1; dMaxY = -1; dMaxZ = -1;
+    }
 
     if (this.blastIntensity > 0) {
       this.blastIntensity = Math.max(0, this.blastIntensity - 0.06);
@@ -636,7 +670,7 @@ export class VoxelRenderer {
     u[0] = canvas.width;
     u[1] = canvas.height;
     u[2] = timeSec;
-    u[3] = activeDebrisCount;
+    u[3] = clampedCount;
     u[4] = camPos[0]; u[5] = camPos[1]; u[6] = camPos[2];
     u[8] = camRight[0]; u[9] = camRight[1]; u[10] = camRight[2];
     u[12] = camUp[0]; u[13] = camUp[1]; u[14] = camUp[2];
@@ -646,6 +680,8 @@ export class VoxelRenderer {
     u[25] = this.blastPos[1];
     u[26] = this.blastPos[2];
     u[27] = this.blastIntensity;
+    u[28] = dMinX; u[29] = dMinY; u[30] = dMinZ; u[31] = 0;
+    u[32] = dMaxX; u[33] = dMaxY; u[34] = dMaxZ; u[35] = 0;
 
     device.queue.writeBuffer(this.uniformBuffer, 0, u);
 
