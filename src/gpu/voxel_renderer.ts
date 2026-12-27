@@ -16,6 +16,17 @@ import {
 } from '../math/world_pos';
 import rayDdaWgsl from './shaders/ray_dda.wgsl?raw';
 
+type WasmPhysics = {
+  physics_version: () => string;
+  analyze_collapse: (
+    voxels: Uint32Array,
+    w: number,
+    h: number,
+    d: number,
+    maxCantilever: number
+  ) => Uint32Array;
+};
+
 const WORLD_W = WORLD_CHUNKS_X * CHUNK_SIZE; // 256
 const WORLD_H = WORLD_CHUNKS_Y * CHUNK_SIZE; // 128
 const WORLD_D = WORLD_CHUNKS_Z * CHUNK_SIZE; // 256
@@ -46,6 +57,7 @@ export class VoxelRenderer {
   private debrisGpuData: Float32Array;
   private simHeader: Int32Array;
   private worker: Worker;
+  private wasmPhysics: WasmPhysics | null = null;
 
   // 128-bit 星區原點與串流中心 (單位: Chunk = 32 格)
   private originCX = 0;
@@ -125,6 +137,18 @@ export class VoxelRenderer {
       debrisSab,
       headerSab,
     });
+
+    // 非同步載入 Rust/WASM 物理核心
+    const wasmUrl = `${import.meta.env.BASE_URL}wasm/core_physics.js`;
+    import(/* @vite-ignore */ wasmUrl)
+      .then(async (mod) => {
+        await mod.default();
+        this.wasmPhysics = mod;
+        console.log('✅ WASM 載入成功:', mod.physics_version());
+      })
+      .catch((err) => {
+        console.warn('WASM 尚未編譯或載入失敗，將略過 FEA 結構崩塌:', err);
+      });
 
     // 3. 上傳 macroGrid 與 chunkPool 到 WebGPU Storage Buffer
     this.macroBuffer = createStorageBuffer(device, this.chunks.macroGrid);
@@ -296,7 +320,6 @@ export class VoxelRenderer {
     if (fwd === 0 && strafe === 0 && vert === 0) return;
 
     const speed = 75 * dt;
-    // 水平前向向量 (朝向目前觀察中心)
     const dirX = -Math.sin(this.yaw);
     const dirZ = -Math.cos(this.yaw);
     const rightX = Math.cos(this.yaw);
@@ -473,6 +496,60 @@ export class VoxelRenderer {
       }
     }
 
+    // 呼叫 Rust/WASM FEA 結構應力分析：偵測失去支撐的樹冠或懸空方塊
+    if (changed && this.wasmPhysics) {
+      const boxR = 12;
+      const boxH = 28;
+      const minX = Math.max(0, hx - boxR);
+      const maxX = Math.min(WORLD_W - 1, hx + boxR);
+      const minY = Math.max(0, hy - 4);
+      const maxY = Math.min(WORLD_H - 1, hy + boxH);
+      const minZ = Math.max(0, hz - boxR);
+      const maxZ = Math.min(WORLD_D - 1, hz + boxR);
+
+      const w = maxX - minX + 1;
+      const h = maxY - minY + 1;
+      const d = maxZ - minZ + 1;
+      const localVoxels = new Uint32Array(w * h * d);
+
+      for (let lz = 0; lz < d; lz++) {
+        for (let ly = 0; ly < h; ly++) {
+          for (let lx = 0; lx < w; lx++) {
+            localVoxels[lx + ly * w + lz * w * h] = this.chunks.getVoxel(
+              minX + lx,
+              minY + ly,
+              minZ + lz
+            );
+          }
+        }
+      }
+
+      // maxCantilever = 6：超過 6 格未受支撐就會應力斷裂
+      const collapsed = this.wasmPhysics.analyze_collapse(localVoxels, w, h, d, 6);
+      for (let i = 0; i < collapsed.length; i += 3) {
+        const wx = minX + collapsed[i];
+        const wy = minY + collapsed[i + 1];
+        const wz = minZ + collapsed[i + 2];
+        const matId = this.chunks.getVoxel(wx, wy, wz);
+        if (matId !== 0) {
+          this.chunks.setVoxel(wx, wy, wz, 0);
+          if (newParticles.length < MAX_DEBRIS) {
+            newParticles.push({
+              x: wx + 0.5,
+              y: wy + 0.5,
+              z: wz + 0.5,
+              vx: (Math.random() - 0.5) * 3.5,
+              vy: 1.5 + Math.random() * 2.5,
+              vz: (Math.random() - 0.5) * 3.5,
+              size: 0.45,
+              id: matId,
+              life: 2.8 + Math.random() * 1.5,
+            });
+          }
+        }
+      }
+    }
+
     if (changed) {
       this.syncWorldBuffers();
     }
@@ -493,7 +570,8 @@ export class VoxelRenderer {
     if (this.hudCoordEl && timeSec - this.lastHudUpdate > 0.1) {
       this.lastHudUpdate = timeSec;
       const tick = Atomics.load(this.simHeader, 1);
-      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Tick: ${tick}`;
+      const wasmStatus = this.wasmPhysics ? 'WASM:ON' : 'WASM:OFF';
+      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Tick: ${tick} | ${wasmStatus}`;
     }
 
     const activeDebrisCount = Atomics.load(this.simHeader, 0);

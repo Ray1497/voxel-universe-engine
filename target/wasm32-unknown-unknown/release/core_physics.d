@@ -1,0 +1,1 @@
+/workspaces/voxel-universe-engine/target/wasm32-unknown-unknown/release/core_physics.wasm: /workspaces/voxel-universe-engine/crates/core-physics/src/fea_stress.rs /workspaces/voxel-universe-engine/crates/core-physics/src/lib.rs
