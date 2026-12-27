@@ -1,5 +1,12 @@
 import type { GpuContext } from './context';
-import { createStorageBuffer, createUniformBuffer, generateVoxelIsland, GRID_SIZE } from './buffers';
+import { createStorageBuffer, createUniformBuffer } from './buffers';
+import {
+  CHUNK_SIZE,
+  ChunkManager,
+  WORLD_CHUNKS_X,
+  WORLD_CHUNKS_Y,
+  WORLD_CHUNKS_Z,
+} from '../world/chunk_manager';
 import { createSharedSimBuffers, MAX_DEBRIS } from '../sim/shared_state';
 import {
   createWorldPos,
@@ -8,6 +15,10 @@ import {
   type WorldPos,
 } from '../math/world_pos';
 import rayDdaWgsl from './shaders/ray_dda.wgsl?raw';
+
+const WORLD_W = WORLD_CHUNKS_X * CHUNK_SIZE; // 256
+const WORLD_H = WORLD_CHUNKS_Y * CHUNK_SIZE; // 128
+const WORLD_D = WORLD_CHUNKS_Z * CHUNK_SIZE; // 256
 
 const sub = (a: number[], b: number[]) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const cross = (a: number[], b: number[]) => [
@@ -25,25 +36,25 @@ export class VoxelRenderer {
   private pipeline: GPURenderPipeline;
   private bindGroup: GPUBindGroup;
   private uniformBuffer: GPUBuffer;
-  private voxelBuffer: GPUBuffer;
+  private macroBuffer: GPUBuffer;
+  private chunkPoolBuffer: GPUBuffer;
   private debrisBuffer: GPUBuffer;
 
-  // SharedArrayBuffer 共享記憶體視圖（零拷貝同步）
-  private voxels: Uint32Array;
+  private chunks: ChunkManager;
   private debrisGpuData: Float32Array;
   private simHeader: Int32Array;
   private worker: Worker;
 
-  // 128-bit 大世界座標（假設這座微體素島位於距離原點 1000 個星區外、超過 100 萬公尺的深空）
   private islandOrigin: WorldPos = createWorldPos(0, 0, 0, 1000n, 0n, -500n);
   private hudCoordEl: HTMLElement | null = null;
   private lastHudUpdate = 0;
 
-  private uniformData = new Float32Array(20);
+  // 對應 WGSL Uniforms: 24 floats (96 bytes)
+  private uniformData = new Float32Array(24);
 
   private yaw = 0.7;
-  private pitch = 0.5;
-  private dist = 105;
+  private pitch = 0.48;
+  private dist = 260;
   private dragging = false;
   private moved = false;
   private lastX = 0;
@@ -65,7 +76,6 @@ export class VoxelRenderer {
       }
     };
 
-    // 在 HUD 下方掛載即時星區座標顯示列
     if (hud) {
       const coordDiv = document.createElement('div');
       coordDiv.style.fontSize = '11px';
@@ -75,35 +85,35 @@ export class VoxelRenderer {
       this.hudCoordEl = coordDiv;
     }
 
-    // 1. 生成 64³ 島嶼並建立 SharedArrayBuffer 共享給物理 Worker
-    const initialVoxels = generateVoxelIsland(GRID_SIZE);
-    this.voxelCount = initialVoxels.length;
+    // 1. 建立兩層式稀疏體素管理器並產生多島嶼群島
+    this.chunks = new ChunkManager(64);
+    this.chunks.generateArchipelago();
+    this.voxelCount = WORLD_W * WORLD_H * WORLD_D;
 
-    const { voxelSab, debrisSab, headerSab } = createSharedSimBuffers(this.voxelCount);
-    this.voxels = new Uint32Array(voxelSab);
-    this.voxels.set(initialVoxels);
+    // 2. 初始化 SharedArrayBuffer 與物理 Worker
+    const { voxelSab, debrisSab, headerSab } = createSharedSimBuffers(16);
     this.debrisGpuData = new Float32Array(debrisSab);
     this.simHeader = new Int32Array(headerSab);
 
-    // 2. 啟動獨立的物理 Worker（60Hz 固定步長 Tick）
     this.worker = new Worker(new URL('../sim/sim.worker.ts', import.meta.url), { type: 'module' });
     this.worker.postMessage({
       type: 'init',
-      gridSize: GRID_SIZE,
+      gridSize: 4,
       voxelSab,
       debrisSab,
       headerSab,
     });
 
-    // 3. 建立 GPU Buffers
-    this.voxelBuffer = createStorageBuffer(device, this.voxels);
+    // 3. 上傳 macroGrid 與 chunkPool 到 WebGPU Storage Buffer
+    this.macroBuffer = createStorageBuffer(device, this.chunks.macroGrid);
+    this.chunkPoolBuffer = createStorageBuffer(device, this.chunks.chunkPool);
     this.uniformBuffer = createUniformBuffer(device, this.uniformData.byteLength);
     this.debrisBuffer = device.createBuffer({
       size: this.debrisGpuData.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
-    // 4. 編譯 WGSL 並攔截錯誤（方便手機除錯）
+    // 4. 編譯 WGSL 並攔截錯誤
     const shaderModule = device.createShaderModule({ code: rayDdaWgsl });
     shaderModule.getCompilationInfo().then((info) => {
       for (const m of info.messages) {
@@ -125,8 +135,9 @@ export class VoxelRenderer {
       layout: this.pipeline.getBindGroupLayout(0),
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
-        { binding: 1, resource: { buffer: this.voxelBuffer } },
-        { binding: 2, resource: { buffer: this.debrisBuffer } },
+        { binding: 1, resource: { buffer: this.macroBuffer } },
+        { binding: 2, resource: { buffer: this.chunkPoolBuffer } },
+        { binding: 3, resource: { buffer: this.debrisBuffer } },
       ],
     });
     device.popErrorScope().then((err) => {
@@ -146,7 +157,7 @@ export class VoxelRenderer {
     });
     window.addEventListener('pointerup', (e) => {
       if (this.dragging && !this.moved) {
-        this.blastAtScreenPos(e.clientX, e.clientY, 2.6);
+        this.blastAtScreenPos(e.clientX, e.clientY, 4.0);
       }
       this.dragging = false;
       canvas.style.cursor = 'grab';
@@ -164,22 +175,20 @@ export class VoxelRenderer {
     canvas.addEventListener(
       'wheel',
       (e) => {
-        this.dist = Math.max(20, Math.min(220, this.dist + e.deltaY * 0.1));
+        this.dist = Math.max(40, Math.min(480, this.dist + e.deltaY * 0.25));
       },
       { passive: true }
     );
   }
 
   private getCameraBasis() {
-    const target = [GRID_SIZE * 0.5, GRID_SIZE * 0.32, GRID_SIZE * 0.5];
+    const target = [WORLD_W * 0.5, 22, WORLD_D * 0.5];
     const camLocal = [
       target[0] + Math.cos(this.pitch) * Math.sin(this.yaw) * this.dist,
       target[1] + Math.sin(this.pitch) * this.dist,
       target[2] + Math.cos(this.pitch) * Math.cos(this.yaw) * this.dist,
     ];
 
-    // 浮動原點（Floating Origin）轉換：
-    // 將相機放在星區座標系中，並透過 toRelativeF32 算出精準的相對偏移送給 GPU
     const cameraWorld = createWorldPos(
       this.islandOrigin.lx + camLocal[0],
       this.islandOrigin.ly + camLocal[1],
@@ -196,18 +205,14 @@ export class VoxelRenderer {
     return { camPos: relCam, camFwd, camRight, camUp, cameraWorld };
   }
 
-  private getVoxel(x: number, y: number, z: number): number {
-    if (x < 0 || y < 0 || z < 0 || x >= GRID_SIZE || y >= GRID_SIZE || z >= GRID_SIZE) return 0;
-    return this.voxels[x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE];
-  }
-
-  private raycastVoxel(ro: number[], rd: number[], maxSteps = 256): [number, number, number] | null {
+  private raycastVoxel(ro: number[], rd: number[], maxSteps = 384): [number, number, number] | null {
+    const bounds = [WORLD_W, WORLD_H, WORLD_D];
     const invD = rd.map((c) => 1 / (Math.abs(c) < 1e-6 ? 1e-6 : c));
     let tmin = -Infinity;
     let tmax = Infinity;
     for (let i = 0; i < 3; i++) {
       const t0 = (0 - ro[i]) * invD[i];
-      const t1 = (GRID_SIZE - ro[i]) * invD[i];
+      const t1 = (bounds[i] - ro[i]) * invD[i];
       tmin = Math.max(tmin, Math.min(t0, t1));
       tmax = Math.min(tmax, Math.max(t0, t1));
     }
@@ -216,9 +221,9 @@ export class VoxelRenderer {
     const tStart = Math.max(tmin, 0) + 0.0001;
     const sp = [ro[0] + rd[0] * tStart, ro[1] + rd[1] * tStart, ro[2] + rd[2] * tStart];
 
-    let mx = Math.floor(Math.max(0, Math.min(GRID_SIZE - 0.001, sp[0])));
-    let my = Math.floor(Math.max(0, Math.min(GRID_SIZE - 0.001, sp[1])));
-    let mz = Math.floor(Math.max(0, Math.min(GRID_SIZE - 0.001, sp[2])));
+    let mx = Math.floor(Math.max(0, Math.min(WORLD_W - 0.001, sp[0])));
+    let my = Math.floor(Math.max(0, Math.min(WORLD_H - 0.001, sp[1])));
+    let mz = Math.floor(Math.max(0, Math.min(WORLD_D - 0.001, sp[2])));
 
     const sx = rd[0] < 0 ? -1 : 1;
     const sy = rd[1] < 0 ? -1 : 1;
@@ -233,8 +238,8 @@ export class VoxelRenderer {
     let sdz = (rd[2] < 0 ? sp[2] - mz : mz + 1 - sp[2]) * ddz;
 
     for (let i = 0; i < maxSteps; i++) {
-      if (mx < 0 || my < 0 || mz < 0 || mx >= GRID_SIZE || my >= GRID_SIZE || mz >= GRID_SIZE) break;
-      if (this.getVoxel(mx, my, mz) !== 0) return [mx, my, mz];
+      if (mx < 0 || my < 0 || mz < 0 || mx >= WORLD_W || my >= WORLD_H || mz >= WORLD_D) break;
+      if (this.chunks.getVoxel(mx, my, mz) !== 0) return [mx, my, mz];
 
       if (sdx < sdy) {
         if (sdx < sdz) { sdx += ddx; mx += sx; }
@@ -262,7 +267,7 @@ export class VoxelRenderer {
       camFwd[2] + sx * camRight[2] * 0.65 + sy * camUp[2] * 0.65,
     ]);
 
-    const hit = this.raycastVoxel(camPos, rd, 256);
+    const hit = this.raycastVoxel(camPos, rd, 384);
     if (!hit) return;
 
     const [hx, hy, hz] = hit;
@@ -271,27 +276,26 @@ export class VoxelRenderer {
     let changed = false;
     const newParticles = [];
 
-    for (let z = Math.max(0, hz - rCeil); z <= Math.min(GRID_SIZE - 1, hz + rCeil); z++) {
-      for (let y = Math.max(0, hy - rCeil); y <= Math.min(GRID_SIZE - 1, hy + rCeil); y++) {
-        for (let x = Math.max(0, hx - rCeil); x <= Math.min(GRID_SIZE - 1, hx + rCeil); x++) {
+    for (let z = Math.max(0, hz - rCeil); z <= Math.min(WORLD_D - 1, hz + rCeil); z++) {
+      for (let y = Math.max(0, hy - rCeil); y <= Math.min(WORLD_H - 1, hy + rCeil); y++) {
+        for (let x = Math.max(0, hx - rCeil); x <= Math.min(WORLD_W - 1, hx + rCeil); x++) {
           const dx = x - hx, dy = y - hy, dz = z - hz;
           if (dx * dx + dy * dy + dz * dz <= rSq) {
-            const idx = x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE;
-            const matId = this.voxels[idx];
+            const matId = this.chunks.getVoxel(x, y, z);
             if (matId !== 0) {
-              this.voxels[idx] = 0;
+              this.chunks.setVoxel(x, y, z, 0);
               changed = true;
 
-              if (newParticles.length < MAX_DEBRIS && Math.random() < 0.7) {
+              if (newParticles.length < MAX_DEBRIS && Math.random() < 0.6) {
                 const len = Math.hypot(dx, dy, dz) || 1;
                 newParticles.push({
                   x: x + 0.5,
                   y: y + 0.5,
                   z: z + 0.5,
-                  vx: (dx / len) * (4 + Math.random() * 6) + (Math.random() - 0.5) * 3,
-                  vy: Math.max(2, (dy / len) * 6 + 6 + Math.random() * 5),
-                  vz: (dz / len) * (4 + Math.random() * 6) + (Math.random() - 0.5) * 3,
-                  size: 0.25 + Math.random() * 0.2,
+                  vx: (dx / len) * (5 + Math.random() * 8) + (Math.random() - 0.5) * 4,
+                  vy: Math.max(3, (dy / len) * 8 + 8 + Math.random() * 6),
+                  vz: (dz / len) * (5 + Math.random() * 8) + (Math.random() - 0.5) * 4,
+                  size: 0.4 + Math.random() * 0.3,
                   id: matId,
                   life: 2.5 + Math.random() * 2.0,
                 });
@@ -304,11 +308,18 @@ export class VoxelRenderer {
 
     if (changed) {
       this.gpu.device.queue.writeBuffer(
-        this.voxelBuffer,
+        this.macroBuffer,
         0,
-        this.voxels.buffer,
-        this.voxels.byteOffset,
-        this.voxels.byteLength
+        this.chunks.macroGrid.buffer,
+        this.chunks.macroGrid.byteOffset,
+        this.chunks.macroGrid.byteLength
+      );
+      this.gpu.device.queue.writeBuffer(
+        this.chunkPoolBuffer,
+        0,
+        this.chunks.chunkPool.buffer,
+        this.chunks.chunkPool.byteOffset,
+        this.chunks.chunkPool.byteLength
       );
     }
 
@@ -321,16 +332,13 @@ export class VoxelRenderer {
     const { device, context, canvas } = this.gpu;
     const { camPos, camFwd, camRight, camUp, cameraWorld } = this.getCameraBasis();
 
-    // 每 100ms 更新一次 HUD 上的大世界星區座標與 Worker Tick
     if (this.hudCoordEl && timeSec - this.lastHudUpdate > 0.1) {
       this.lastHudUpdate = timeSec;
       const tick = Atomics.load(this.simHeader, 1);
-      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Worker Tick: ${tick}`;
+      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Tick: ${tick}`;
     }
 
-    // 直接從 SharedArrayBuffer 零拷貝讀取 Worker 最新算好的碎塊數量與座標
     const activeDebrisCount = Atomics.load(this.simHeader, 0);
-    // 修正後：
     device.queue.writeBuffer(
       this.debrisBuffer,
       0,
@@ -348,7 +356,7 @@ export class VoxelRenderer {
     u[8] = camRight[0]; u[9] = camRight[1]; u[10] = camRight[2];
     u[12] = camUp[0]; u[13] = camUp[1]; u[14] = camUp[2];
     u[16] = camFwd[0]; u[17] = camFwd[1]; u[18] = camFwd[2];
-    u[19] = GRID_SIZE;
+    u[20] = WORLD_W; u[21] = WORLD_H; u[22] = WORLD_D;
 
     device.queue.writeBuffer(this.uniformBuffer, 0, u);
 
@@ -359,7 +367,7 @@ export class VoxelRenderer {
           view: context.getCurrentTexture().createView(),
           loadOp: 'clear',
           storeOp: 'store',
-          clearValue: { r: 0.05, g: 0.07, b: 0.12, a: 1.0 },
+          clearValue: { r: 0.04, g: 0.06, b: 0.12, a: 1.0 },
         },
       ],
     });
