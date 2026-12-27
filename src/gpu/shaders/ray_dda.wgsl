@@ -10,7 +10,7 @@ struct Uniforms {
   pad3       : f32,
   camFwd     : vec3f,
   pad4       : f32,
-  worldSize  : vec3f, // 256.0, 128.0, 256.0
+  worldSize  : vec3f,
   pad5       : f32,
 };
 
@@ -100,7 +100,6 @@ struct Hit {
   dist   : f32,
 };
 
-// 穩定扁平 DDA：保留高相容性，同時在空區域以 4 格大步前進加速
 fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   var hit : Hit;
   hit.found = false;
@@ -191,6 +190,12 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
 
   let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
   var color = mix(vec3f(0.04, 0.06, 0.12), vec3f(0.16, 0.32, 0.58), skyT);
+
+  // 確保 binding(3) debris 不被 layout: 'auto' 最佳化吃掉
+  if (u.debrisCount > 0.0) {
+    let dummy = debris[0].info.y;
+    color += vec3f(dummy * 0.0);
+  }
 
   let hit = traceVoxels(ro, rd, 220);
 
