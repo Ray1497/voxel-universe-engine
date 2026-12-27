@@ -1,6 +1,12 @@
 import type { GpuContext } from './context';
 import { createStorageBuffer, createUniformBuffer, generateVoxelIsland, GRID_SIZE } from './buffers';
 import { createSharedSimBuffers, MAX_DEBRIS } from '../sim/shared_state';
+import {
+  createWorldPos,
+  formatWorldPos,
+  toRelativeF32,
+  type WorldPos,
+} from '../math/world_pos';
 import rayDdaWgsl from './shaders/ray_dda.wgsl?raw';
 
 const sub = (a: number[], b: number[]) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
@@ -28,6 +34,11 @@ export class VoxelRenderer {
   private simHeader: Int32Array;
   private worker: Worker;
 
+  // 128-bit 大世界座標（假設這座微體素島位於距離原點 1000 個星區外、超過 100 萬公尺的深空）
+  private islandOrigin: WorldPos = createWorldPos(0, 0, 0, 1000n, 0n, -500n);
+  private hudCoordEl: HTMLElement | null = null;
+  private lastHudUpdate = 0;
+
   private uniformData = new Float32Array(20);
 
   private yaw = 0.7;
@@ -53,6 +64,16 @@ export class VoxelRenderer {
         hud.innerHTML += `<br>[GPU錯誤] ${msg}`;
       }
     };
+
+    // 在 HUD 下方掛載即時星區座標顯示列
+    if (hud) {
+      const coordDiv = document.createElement('div');
+      coordDiv.style.fontSize = '11px';
+      coordDiv.style.opacity = '0.85';
+      coordDiv.style.marginTop = '4px';
+      hud.appendChild(coordDiv);
+      this.hudCoordEl = coordDiv;
+    }
 
     // 1. 生成 64³ 島嶼並建立 SharedArrayBuffer 共享給物理 Worker
     const initialVoxels = generateVoxelIsland(GRID_SIZE);
@@ -151,15 +172,28 @@ export class VoxelRenderer {
 
   private getCameraBasis() {
     const target = [GRID_SIZE * 0.5, GRID_SIZE * 0.32, GRID_SIZE * 0.5];
-    const camPos = [
+    const camLocal = [
       target[0] + Math.cos(this.pitch) * Math.sin(this.yaw) * this.dist,
       target[1] + Math.sin(this.pitch) * this.dist,
       target[2] + Math.cos(this.pitch) * Math.cos(this.yaw) * this.dist,
     ];
-    const camFwd = norm(sub(target, camPos));
+
+    // 浮動原點（Floating Origin）轉換：
+    // 將相機放在星區座標系中，並透過 toRelativeF32 算出精準的相對偏移送給 GPU
+    const cameraWorld = createWorldPos(
+      this.islandOrigin.lx + camLocal[0],
+      this.islandOrigin.ly + camLocal[1],
+      this.islandOrigin.lz + camLocal[2],
+      this.islandOrigin.sx,
+      this.islandOrigin.sy,
+      this.islandOrigin.sz
+    );
+    const relCam = toRelativeF32(cameraWorld, this.islandOrigin);
+
+    const camFwd = norm(sub(target, relCam));
     const camRight = norm(cross(camFwd, [0, 1, 0]));
     const camUp = cross(camRight, camFwd);
-    return { camPos, camFwd, camRight, camUp };
+    return { camPos: relCam, camFwd, camRight, camUp, cameraWorld };
   }
 
   private getVoxel(x: number, y: number, z: number): number {
@@ -245,7 +279,6 @@ export class VoxelRenderer {
             const idx = x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE;
             const matId = this.voxels[idx];
             if (matId !== 0) {
-              // 直接修改 SharedArrayBuffer（Worker 碰撞偵測會立刻看到這個破洞）
               this.voxels[idx] = 0;
               changed = true;
 
@@ -286,7 +319,14 @@ export class VoxelRenderer {
 
   public render(timeSec: number) {
     const { device, context, canvas } = this.gpu;
-    const { camPos, camFwd, camRight, camUp } = this.getCameraBasis();
+    const { camPos, camFwd, camRight, camUp, cameraWorld } = this.getCameraBasis();
+
+    // 每 100ms 更新一次 HUD 上的大世界星區座標與 Worker Tick
+    if (this.hudCoordEl && timeSec - this.lastHudUpdate > 0.1) {
+      this.lastHudUpdate = timeSec;
+      const tick = Atomics.load(this.simHeader, 1);
+      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Worker Tick: ${tick}`;
+    }
 
     // 直接從 SharedArrayBuffer 零拷貝讀取 Worker 最新算好的碎塊數量與座標
     const activeDebrisCount = Atomics.load(this.simHeader, 0);
