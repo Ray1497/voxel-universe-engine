@@ -84,8 +84,8 @@ fn getSpaceSky(rd : vec3f, sunDir : vec3f) -> vec3f {
 
   // 太陽本體與大氣散射光暈
   let sunDot = max(dot(rd, sunDir), 0.0);
-  col += vec3f(1.0, 0.82, 0.55) * pow(sunDot, 12.0) * 0.22;  // 大範圍暖色光暈
-  col += vec3f(1.0, 0.92, 0.75) * pow(sunDot, 128.0) * 0.9;  // 核心亮斑
+  col += vec3f(1.0, 0.82, 0.55) * pow(sunDot, 12.0) * 0.22;
+  col += vec3f(1.0, 0.92, 0.75) * pow(sunDot, 128.0) * 0.9;
 
   return col;
 }
@@ -363,7 +363,6 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       albedo = mix(albedo, skyRefl, 0.38);
     }
 
-    // 效能優化：距離超過 140 格的遠景體素跳過二次陰影射線
     var shadow = 1.0;
     if (hit.dist < 140.0) {
       let shadowHit = traceVoxels(hit.pos + hit.normal * 0.05, sunDir, 10);
@@ -387,8 +386,8 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
 
     let litColor = albedo * (diff * 0.92 + hemi * 0.30) * edgeAO + vec3f(spec);
 
-    // 遠景大氣霧氣：平滑融進深空與星雲背景
-    let fogFactor = clamp((hit.dist - 90.0) / 180.0, 0.0, 0.85);
+    // 遠景大氣霧氣：拉遠起始距離至 220 格、最高濃度 0.45，避免島嶼看起來像半透明
+    let fogFactor = clamp((hit.dist - 220.0) / 320.0, 0.0, 0.45);
     color = mix(litColor, skyColor, fogFactor * fogFactor);
   }
 
