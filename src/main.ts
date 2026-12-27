@@ -3,7 +3,7 @@ import { VoxelRenderer } from './gpu/voxel_renderer';
 
 async function main() {
   const hud = document.getElementById('hud');
-  const canvas = document.getElementById('canvas') as HTMLCanvasElement | null;
+  const canvas = (document.getElementById('canvas') ?? document.querySelector('canvas')) as HTMLCanvasElement | null;
 
   if (!canvas) {
     if (hud) hud.textContent = '找不到 #canvas 元素';
