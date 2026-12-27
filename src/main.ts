@@ -1,48 +1,73 @@
 import { initWebGPU } from './gpu/context';
 import { VoxelRenderer } from './gpu/voxel_renderer';
-import { GRID_SIZE } from './gpu/buffers';
 
-async function bootstrap() {
-  const hud = document.getElementById('hud')!;
-  const canvas = document.getElementById('gpu-canvas') as HTMLCanvasElement;
+async function main() {
+  const hud = document.getElementById('hud');
+  const canvas = document.getElementById('canvas') as HTMLCanvasElement | null;
 
-  const sabOk = window.crossOriginIsolated && typeof SharedArrayBuffer !== 'undefined';
+  if (!canvas) {
+    if (hud) hud.textContent = '找不到 #canvas 元素';
+    return;
+  }
+
+  // 自動對齊視窗解析度與裝置像素比 (DPR)
+  const resize = () => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.floor(window.innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(window.innerHeight * dpr));
+    canvas.style.width = `${window.innerWidth}px`;
+    canvas.style.height = `${window.innerHeight}px`;
+  };
+  resize();
+  window.addEventListener('resize', resize);
 
   try {
     const gpu = await initWebGPU(canvas);
-    const info = gpu.adapter.info;
-    const gpuName = info?.description || info?.vendor || 'Unknown GPU';
     const renderer = new VoxelRenderer(gpu);
+    const sabOk = typeof SharedArrayBuffer !== 'undefined';
 
-    let frameCount = 0;
-    let lastTime = performance.now();
+    let frames = 0;
+    let lastFpsTime = performance.now();
     let fps = 0;
 
-    function frame(now: number) {
-      frameCount++;
-      if (now - lastTime >= 500) {
-        fps = Math.round((frameCount * 1000) / (now - lastTime));
-        frameCount = 0;
-        lastTime = now;
+    const infoLine = document.createElement('div');
+    if (hud) {
+      hud.innerHTML = '';
+      hud.appendChild(infoLine);
+    }
 
-        hud.innerHTML = [
-          `[WebGPU + WGSL 零依賴光線追蹤微體素]`,
-          `GPU: ${gpuName} | SAB: ${sabOk ? '✅' : '❌'}`,
-          `體素: ${GRID_SIZE}³ (${renderer.voxelCount.toLocaleString()}) | FPS: ${fps}`,
-          `操作：拖曳旋轉視角 | 滾輪縮放`,
-        ].join('<br>');
+    const updateHud = () => {
+      const adapterName = (gpu.adapter as any)?.info?.vendor || 'WebGPU';
+      infoLine.innerHTML = [
+        `[WebGPU + WGSL 零依賴光線追蹤微體素]`,
+        `GPU: ${adapterName} | SAB: ${sabOk ? '✅' : '❌'}`,
+        `體素: 256×128×256 (${renderer.voxelCount.toLocaleString()}) | FPS: ${fps}`,
+        `操作: 拖曳旋轉視角 | 滾輪縮放 | 點擊炸毀`,
+      ].join('<br>');
+    };
+    updateHud();
+
+    const loop = (now: number) => {
+      frames++;
+      if (now - lastFpsTime >= 500) {
+        fps = Math.round((frames * 1000) / (now - lastFpsTime));
+        frames = 0;
+        lastFpsTime = now;
+        updateHud();
       }
 
       renderer.render(now * 0.001);
-      requestAnimationFrame(frame);
-    }
+      requestAnimationFrame(loop);
+    };
 
-    requestAnimationFrame(frame);
+    requestAnimationFrame(loop);
   } catch (err) {
-    hud.style.color = '#ff6666';
-    hud.textContent = `啟動失敗：${err instanceof Error ? err.message : String(err)}`;
     console.error(err);
+    if (hud) {
+      hud.style.color = '#ff6b6b';
+      hud.textContent = `初始化失敗：${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 }
 
-bootstrap();
+main();
