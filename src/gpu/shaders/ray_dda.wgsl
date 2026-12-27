@@ -87,9 +87,9 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   let deltaDist = abs(1.0 / max(abs(rd), vec3f(1e-6)));
 
   var sideDist = vec3f(
-    select((mapPos.x + 1.0 - startPos.x), (startPos.x - f32(mapPos.x)), rd.x < 0.0),
-    select((mapPos.y + 1.0 - startPos.y), (startPos.y - f32(mapPos.y)), rd.y < 0.0),
-    select((mapPos.z + 1.0 - startPos.z), (startPos.z - f32(mapPos.z)), rd.z < 0.0)
+    select((f32(mapPos.x) + 1.0 - startPos.x), (startPos.x - f32(mapPos.x)), rd.x < 0.0),
+    select((f32(mapPos.y) + 1.0 - startPos.y), (startPos.y - f32(mapPos.y)), rd.y < 0.0),
+    select((f32(mapPos.z) + 1.0 - startPos.z), (startPos.z - f32(mapPos.z)), rd.z < 0.0)
   ) * deltaDist;
 
   var mask = vec3f(0.0);
