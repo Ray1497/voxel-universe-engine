@@ -10,6 +10,19 @@ interface DebrisParticle {
   size: number;
   id: number;
   life: number;
+  // 四元數姿勢與角速度 (rad/s)，若 spawn 時未帶入會自動預設為單位四元數與 0
+  qx?: number; qy?: number; qz?: number; qw?: number;
+  avx?: number; avy?: number; avz?: number;
+}
+
+interface ActiveDebris {
+  x: number; y: number; z: number;
+  vx: number; vy: number; vz: number;
+  size: number;
+  id: number;
+  life: number;
+  qx: number; qy: number; qz: number; qw: number;
+  avx: number; avy: number; avz: number;
 }
 
 const CHUNK_SIZE = 32;
@@ -21,18 +34,16 @@ const WORLD_H = 128;
 const WORLD_D = 256;
 const EMPTY_CHUNK = 0xffffffff;
 
-// 對照 ray_dda.wgsl 裡碎塊的尺寸定義：
-// 若 Shader 把 size 當完整邊長 (box half-extent = size * 0.5)，保留 0.5；
-// 若 Shader 把 size 當半寬 / 半徑，改成 1.0。
-const SIZE_TO_RADIUS = 0.5;
+// Instanced Cube 半徑與 posSize.w 一致
+const SIZE_TO_RADIUS = 1.0;
 
 const GRAVITY = -20.0;
 const FLOOR_BOUNCE = 0.18;
 const WALL_BOUNCE = 0.20;
 const GROUND_FRICTION = 0.78;
+const ANGULAR_DAMPING = 0.72;
 const STOP_VY_THRESHOLD = 2.0;
 
-// 相容舊版單層與新版雙層稀疏網格
 let useSparse = false;
 let gridSize = 64;
 let voxels: Uint32Array | null = null;
@@ -41,7 +52,7 @@ let chunkPool: Uint32Array | null = null;
 
 let debrisOut: Float32Array | null = null;
 let header: Int32Array | null = null;
-let pool: DebrisParticle[] = [];
+let pool: ActiveDebris[] = [];
 let tickId = 0;
 
 function getVoxel(x: number, y: number, z: number): number {
@@ -71,12 +82,48 @@ function getVoxel(x: number, y: number, z: number): number {
   return voxels[ix + iy * gridSize + iz * gridSize * gridSize];
 }
 
-function insertParticle(p: DebrisParticle) {
+function normalizeQuat(p: ActiveDebris) {
+  const len = Math.hypot(p.qx, p.qy, p.qz, p.qw);
+  if (len < 1e-6) {
+    p.qx = 0;
+    p.qy = 0;
+    p.qz = 0;
+    p.qw = 1;
+    return;
+  }
+  const inv = 1 / len;
+  p.qx *= inv;
+  p.qy *= inv;
+  p.qz *= inv;
+  p.qw *= inv;
+}
+
+function insertParticle(raw: DebrisParticle) {
+  const p: ActiveDebris = {
+    x: raw.x,
+    y: raw.y,
+    z: raw.z,
+    vx: raw.vx,
+    vy: raw.vy,
+    vz: raw.vz,
+    size: raw.size,
+    id: raw.id,
+    life: raw.life,
+    qx: raw.qx ?? 0,
+    qy: raw.qy ?? 0,
+    qz: raw.qz ?? 0,
+    qw: raw.qw ?? 1,
+    avx: raw.avx ?? 0,
+    avy: raw.avy ?? 0,
+    avz: raw.avz ?? 0,
+  };
+  normalizeQuat(p);
+
   if (pool.length < MAX_DEBRIS) {
     pool.push(p);
     return;
   }
-  // 池滿時優先覆蓋剩餘壽命最短（最舊／已倒在地上準備消失）的粒子，避免新崩塌直接蒸發
+  // 池滿時優先覆蓋剩餘壽命最短的舊粒子
   let oldestIdx = 0;
   let minLife = pool[0].life;
   for (let i = 1; i < pool.length; i++) {
@@ -91,7 +138,7 @@ function insertParticle(p: DebrisParticle) {
 function stepPhysics(dt: number) {
   if ((!voxels && !chunkPool) || !debrisOut || !header) return;
 
-  const active: DebrisParticle[] = [];
+  const active: ActiveDebris[] = [];
 
   for (const p of pool) {
     p.life -= dt;
@@ -99,7 +146,6 @@ function stepPhysics(dt: number) {
 
     p.vy += GRAVITY * dt;
 
-    // 依速度決定子步數，避免高速碎片穿過薄體素層
     const speed = Math.hypot(p.vx, p.vy, p.vz);
     const steps = Math.min(4, Math.max(1, Math.ceil((speed * dt) / 0.45)));
     const subDt = dt / steps;
@@ -115,6 +161,14 @@ function stepPhysics(dt: number) {
           p.vy = Math.abs(p.vy) < STOP_VY_THRESHOLD ? 0 : -p.vy * FLOOR_BOUNCE;
           p.vx *= GROUND_FRICTION;
           p.vz *= GROUND_FRICTION;
+          p.avx *= ANGULAR_DAMPING;
+          p.avy *= ANGULAR_DAMPING;
+          p.avz *= ANGULAR_DAMPING;
+          if (Math.hypot(p.avx, p.avy, p.avz) < 0.25) {
+            p.avx = 0;
+            p.avy = 0;
+            p.avz = 0;
+          }
         } else {
           p.y = Math.floor(checkY) - r;
           p.vy = -p.vy * FLOOR_BOUNCE;
@@ -144,29 +198,52 @@ function stepPhysics(dt: number) {
       }
     }
 
+    // 四元數角速度積分：dq/dt = 0.5 * ω ⊗ q
+    if (p.avx !== 0 || p.avy !== 0 || p.avz !== 0) {
+      const halfDt = 0.5 * dt;
+      const wx = p.avx;
+      const wy = p.avy;
+      const wz = p.avz;
+      const qx = p.qx;
+      const qy = p.qy;
+      const qz = p.qz;
+      const qw = p.qw;
+
+      p.qx += (wy * qz - wz * qy + wx * qw) * halfDt;
+      p.qy += (wz * qx - wx * qz + wy * qw) * halfDt;
+      p.qz += (wx * qy - wy * qx + wz * qw) * halfDt;
+      p.qw += (-wx * qx - wy * qy - wz * qz) * halfDt;
+      normalizeQuat(p);
+    }
+
     active.push(p);
   }
 
   pool = active;
 
-  // 零拷貝直接寫入 SharedArrayBuffer
+  // 零拷貝直接寫入 SharedArrayBuffer (12 floats = 3 x vec4f)
   for (let i = 0; i < MAX_DEBRIS; i++) {
     const base = i * DEBRIS_STRIDE_FLOATS;
     if (i < active.length) {
       const p = active[i];
       const fade = Math.min(1, p.life);
       const visSize = p.size * fade;
-      // 縮小時往下微移中心，讓方塊底面維持貼地而不是懸空縮小
       const sinkOffset = (p.size - visSize) * SIZE_TO_RADIUS;
 
       debrisOut[base + 0] = p.x;
       debrisOut[base + 1] = p.y - sinkOffset;
       debrisOut[base + 2] = p.z;
       debrisOut[base + 3] = visSize;
-      debrisOut[base + 4] = p.id;
-      debrisOut[base + 5] = 1.0;
+      debrisOut[base + 4] = p.qx;
+      debrisOut[base + 5] = p.qy;
+      debrisOut[base + 6] = p.qz;
+      debrisOut[base + 7] = p.qw;
+      debrisOut[base + 8] = p.id;
+      debrisOut[base + 9] = 1.0;
+      debrisOut[base + 10] = 0.0;
+      debrisOut[base + 11] = 0.0;
     } else {
-      debrisOut[base + 5] = 0.0;
+      debrisOut[base + 9] = 0.0;
     }
   }
 
@@ -191,7 +268,6 @@ self.onmessage = (e: MessageEvent) => {
     debrisOut = new Float32Array(msg.debrisSab);
     header = new Int32Array(msg.headerSab, 0, HEADER_INTS);
 
-    // 固定 60Hz 物理 Tick，與螢幕刷新率完全解耦
     const fixedDt = 1 / 60;
     setInterval(() => stepPhysics(fixedDt), 1000 / 60);
   } else if (msg.type === 'spawn') {
