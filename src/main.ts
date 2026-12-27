@@ -8,7 +8,12 @@ async function bootstrap() {
 
   try {
     const gpu = await initWebGPU(canvas);
-    const info = await gpu.adapter.requestAdapterInfo?.().catch(() => null);
+    // 把原本這兩行：
+    // const info = await gpu.adapter.requestAdapterInfo?.().catch(() => null);
+    // const gpuName = info?.description || info?.vendor || 'Unknown GPU';
+
+    // 改成這樣：
+    const info = gpu.adapter.info;
     const gpuName = info?.description || info?.vendor || 'Unknown GPU';
 
     let frameCount = 0;
