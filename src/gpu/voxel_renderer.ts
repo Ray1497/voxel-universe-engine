@@ -47,6 +47,9 @@ export class VoxelRenderer {
   private simHeader: Int32Array;
   private worker: Worker;
 
+  // 128-bit 星區原點與串流中心 (單位: Chunk = 32 格)
+  private originCX = 0;
+  private originCZ = 0;
   private islandOrigin: WorldPos = createWorldPos(0, 0, 0, 1000n, 0n, -500n);
   private hudCoordEl: HTMLElement | null = null;
   private lastHudUpdate = 0;
@@ -55,6 +58,11 @@ export class VoxelRenderer {
   private uniformData = new Float32Array(28);
   private blastPos: [number, number, number] = [0, 0, 0];
   private blastIntensity = 0;
+
+  // 相機觀察中心相對於目前 256x128x256 視窗的偏移量
+  private targetOffset = [WORLD_W * 0.5, 22, WORLD_D * 0.5];
+  private moveKeys = new Set<string>();
+  private lastTime = 0;
 
   private yaw = 0.7;
   private pitch = 0.48;
@@ -89,12 +97,12 @@ export class VoxelRenderer {
       this.hudCoordEl = coordDiv;
     }
 
-    // 1. 建立兩層式稀疏體素管理器並產生多島嶼群島
+    // 1. 建立兩層式稀疏體素管理器，啟用無限世界串流
     this.chunks = new ChunkManager(64);
-    this.chunks.generateArchipelago();
+    this.chunks.streamAround(this.originCX, this.originCZ);
     this.voxelCount = WORLD_W * WORLD_H * WORLD_D;
 
-    // 2. 初始化 SharedArrayBuffer 與物理 Worker（傳入真實的 macroGrid + chunkPool）
+    // 2. 初始化 SharedArrayBuffer 與物理 Worker
     const { voxelSab, debrisSab, headerSab } = createSharedSimBuffers(16);
     this.debrisGpuData = new Float32Array(debrisSab);
     this.simHeader = new Int32Array(headerSab);
@@ -158,7 +166,7 @@ export class VoxelRenderer {
       if (err) showError(err.message);
     });
 
-    // 5. 相機控制與點擊破壞
+    // 5. 相機旋轉與點擊破壞
     canvas.style.cursor = 'grab';
     canvas.addEventListener('pointerdown', (e) => {
       this.dragging = true;
@@ -193,10 +201,152 @@ export class VoxelRenderer {
       },
       { passive: true }
     );
+
+    // 6. 鍵盤漫遊控制 (WASD / 方向鍵 / Q / E)
+    window.addEventListener('keydown', (e) => this.moveKeys.add(e.key.toLowerCase()));
+    window.addEventListener('keyup', (e) => this.moveKeys.delete(e.key.toLowerCase()));
+
+    // 7. 手機螢幕漫遊方向鍵
+    this.mountMobileControls();
+  }
+
+  private mountMobileControls() {
+    const pad = document.createElement('div');
+    pad.style.cssText = [
+      'position:fixed',
+      'right:16px',
+      'bottom:24px',
+      'display:grid',
+      'grid-template-columns:44px 44px 44px',
+      'grid-template-rows:44px 44px',
+      'gap:6px',
+      'z-index:20',
+      'user-select:none',
+      'touch-action:none',
+    ].join(';');
+
+    const makeBtn = (label: string, key: string, col: number, row: number) => {
+      const btn = document.createElement('button');
+      btn.textContent = label;
+      btn.style.cssText = [
+        `grid-column:${col}`,
+        `grid-row:${row}`,
+        'background:rgba(12,24,48,0.65)',
+        'color:#fff',
+        'border:1px solid rgba(120,190,255,0.45)',
+        'border-radius:10px',
+        'font-size:16px',
+        'backdrop-filter:blur(4px)',
+      ].join(';');
+      const down = (e: Event) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.moveKeys.add(key);
+      };
+      const up = (e: Event) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.moveKeys.delete(key);
+      };
+      btn.addEventListener('pointerdown', down);
+      btn.addEventListener('pointerup', up);
+      btn.addEventListener('pointerleave', up);
+      btn.addEventListener('pointercancel', up);
+      return btn;
+    };
+
+    pad.appendChild(makeBtn('↑', 'w', 2, 1));
+    pad.appendChild(makeBtn('←', 'a', 1, 2));
+    pad.appendChild(makeBtn('↓', 's', 2, 2));
+    pad.appendChild(makeBtn('→', 'd', 3, 2));
+    document.body.appendChild(pad);
+  }
+
+  private syncWorldBuffers() {
+    this.macroGridShared.set(this.chunks.macroGrid);
+    this.chunkPoolShared.set(this.chunks.chunkPool);
+    this.gpu.device.queue.writeBuffer(
+      this.macroBuffer,
+      0,
+      this.chunks.macroGrid.buffer,
+      this.chunks.macroGrid.byteOffset,
+      this.chunks.macroGrid.byteLength
+    );
+    this.gpu.device.queue.writeBuffer(
+      this.chunkPoolBuffer,
+      0,
+      this.chunks.chunkPool.buffer,
+      this.chunks.chunkPool.byteOffset,
+      this.chunks.chunkPool.byteLength
+    );
+  }
+
+  private updateMovementAndStreaming(dt: number) {
+    let fwd = 0;
+    let strafe = 0;
+    let vert = 0;
+
+    if (this.moveKeys.has('w') || this.moveKeys.has('arrowup')) fwd += 1;
+    if (this.moveKeys.has('s') || this.moveKeys.has('arrowdown')) fwd -= 1;
+    if (this.moveKeys.has('d') || this.moveKeys.has('arrowright')) strafe += 1;
+    if (this.moveKeys.has('a') || this.moveKeys.has('arrowleft')) strafe -= 1;
+    if (this.moveKeys.has('e') || this.moveKeys.has(' ')) vert += 1;
+    if (this.moveKeys.has('q') || this.moveKeys.has('shift')) vert -= 1;
+
+    if (fwd === 0 && strafe === 0 && vert === 0) return;
+
+    const speed = 75 * dt;
+    // 水平前向向量 (朝向目前觀察中心)
+    const dirX = -Math.sin(this.yaw);
+    const dirZ = -Math.cos(this.yaw);
+    const rightX = Math.cos(this.yaw);
+    const rightZ = -Math.sin(this.yaw);
+
+    this.targetOffset[0] += (dirX * fwd + rightX * strafe) * speed;
+    this.targetOffset[2] += (dirZ * fwd + rightZ * strafe) * speed;
+    this.targetOffset[1] = Math.max(4, Math.min(96, this.targetOffset[1] + vert * speed * 0.6));
+
+    // Floating Origin：當偏移超過 32 格（一個 Chunk）時，平移星區並觸發動態串流
+    let shiftX = 0;
+    let shiftZ = 0;
+    const center = WORLD_W * 0.5;
+    while (this.targetOffset[0] - center >= CHUNK_SIZE) {
+      this.targetOffset[0] -= CHUNK_SIZE;
+      shiftX += 1;
+    }
+    while (this.targetOffset[0] - center <= -CHUNK_SIZE) {
+      this.targetOffset[0] += CHUNK_SIZE;
+      shiftX -= 1;
+    }
+    while (this.targetOffset[2] - center >= CHUNK_SIZE) {
+      this.targetOffset[2] -= CHUNK_SIZE;
+      shiftZ += 1;
+    }
+    while (this.targetOffset[2] - center <= -CHUNK_SIZE) {
+      this.targetOffset[2] += CHUNK_SIZE;
+      shiftZ -= 1;
+    }
+
+    if (shiftX !== 0 || shiftZ !== 0) {
+      this.originCX += shiftX;
+      this.originCZ += shiftZ;
+      this.islandOrigin = createWorldPos(
+        0,
+        0,
+        0,
+        1000n + BigInt(this.originCX),
+        0n,
+        -500n + BigInt(this.originCZ)
+      );
+
+      if (this.chunks.streamAround(this.originCX, this.originCZ)) {
+        this.syncWorldBuffers();
+      }
+    }
   }
 
   private getCameraBasis() {
-    const target = [WORLD_W * 0.5, 22, WORLD_D * 0.5];
+    const target = this.targetOffset;
     const camLocal = [
       target[0] + Math.cos(this.pitch) * Math.sin(this.yaw) * this.dist,
       target[1] + Math.sin(this.pitch) * this.dist,
@@ -324,25 +474,7 @@ export class VoxelRenderer {
     }
 
     if (changed) {
-      // 同步更新給物理 Worker 用的 SharedArrayBuffer
-      this.macroGridShared.set(this.chunks.macroGrid);
-      this.chunkPoolShared.set(this.chunks.chunkPool);
-
-      // 同步更新給 WebGPU 渲染用的 Buffer
-      this.gpu.device.queue.writeBuffer(
-        this.macroBuffer,
-        0,
-        this.chunks.macroGrid.buffer,
-        this.chunks.macroGrid.byteOffset,
-        this.chunks.macroGrid.byteLength
-      );
-      this.gpu.device.queue.writeBuffer(
-        this.chunkPoolBuffer,
-        0,
-        this.chunks.chunkPool.buffer,
-        this.chunks.chunkPool.byteOffset,
-        this.chunks.chunkPool.byteLength
-      );
+      this.syncWorldBuffers();
     }
 
     if (newParticles.length > 0) {
@@ -351,6 +483,10 @@ export class VoxelRenderer {
   }
 
   public render(timeSec: number) {
+    const dt = this.lastTime > 0 ? Math.min(0.1, timeSec - this.lastTime) : 0.016;
+    this.lastTime = timeSec;
+    this.updateMovementAndStreaming(dt);
+
     const { device, context, canvas } = this.gpu;
     const { camPos, camFwd, camRight, camUp, cameraWorld } = this.getCameraBasis();
 
@@ -369,7 +505,6 @@ export class VoxelRenderer {
       this.debrisGpuData.byteLength
     );
 
-    // 每幀衰減爆炸火光
     if (this.blastIntensity > 0) {
       this.blastIntensity = Math.max(0, this.blastIntensity - 0.06);
     }
