@@ -16,7 +16,6 @@ const CHUNK_SIZE = 32;
 const CHUNK_VOXELS = 32 * 32 * 32; // 32768
 const WORLD_CX = 8;
 const WORLD_CY = 4;
-const WORLD_CZ = 8;
 const WORLD_W = 256;
 const WORLD_H = 128;
 const WORLD_D = 256;
