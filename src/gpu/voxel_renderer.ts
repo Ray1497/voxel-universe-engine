@@ -2,6 +2,7 @@ import type { GpuContext } from './context';
 import { createStorageBuffer, createUniformBuffer } from './buffers';
 import {
   CHUNK_SIZE,
+  CHUNK_VOXEL_COUNT,
   ChunkManager,
   WORLD_CHUNKS_X,
   WORLD_CHUNKS_Y,
@@ -29,6 +30,34 @@ type WasmPhysics = {
     d: number,
     maxCantilever: number
   ) => Uint32Array;
+  analyze_collapse_clusters?: (
+    voxels: Uint32Array,
+    w: number,
+    h: number,
+    d: number,
+    baseCantilever: number,
+    anchorEdges: boolean
+  ) => Uint32Array;
+};
+
+type DebrisSpawn = {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  size: number;
+  id: number;
+  life: number;
+};
+
+type CollapseNode = {
+  x: number;
+  y: number;
+  z: number;
+  id: number;
+  exposed: boolean;
 };
 
 const WORLD_W = WORLD_CHUNKS_X * CHUNK_SIZE; // 256
@@ -113,7 +142,7 @@ export class VoxelRenderer {
       this.hudCoordEl = coordDiv;
     }
 
-    // 1. 建立兩層式稀疏體素管理器，啟用無限世界串流
+    // 1. 建立兩層式稀疏體素管理器，啟用無限世界串流與測試地標
     this.chunks = new ChunkManager(64);
     this.chunks.streamAround(this.originCX, this.originCZ);
     this.voxelCount = WORLD_W * WORLD_H * WORLD_D;
@@ -154,9 +183,11 @@ export class VoxelRenderer {
         console.warn('WASM 尚未編譯或載入失敗，將略過 FEA 結構崩塌:', err);
       });
 
-    // 3. 上傳 macroGrid 與 chunkPool 到 WebGPU Storage Buffer
+    // 3. 上傳初始 macroGrid 與 chunkPool 到 WebGPU Storage Buffer，並清空初始髒標記
     this.macroBuffer = createStorageBuffer(device, this.chunks.macroGrid);
     this.chunkPoolBuffer = createStorageBuffer(device, this.chunks.chunkPool);
+    this.chunks.consumeDirtyUpdates();
+
     this.uniformBuffer = createUniformBuffer(device, this.uniformData.byteLength);
     this.debrisBuffer = device.createBuffer({
       size: this.debrisGpuData.byteLength,
@@ -290,23 +321,36 @@ export class VoxelRenderer {
     document.body.appendChild(pad);
   }
 
+  /** 只同步有變動的 Chunk Slot，避免每次爆炸整池重傳 8 MB */
   private syncWorldBuffers() {
-    this.macroGridShared.set(this.chunks.macroGrid);
-    this.chunkPoolShared.set(this.chunks.chunkPool);
-    this.gpu.device.queue.writeBuffer(
-      this.macroBuffer,
-      0,
-      this.chunks.macroGrid.buffer,
-      this.chunks.macroGrid.byteOffset,
-      this.chunks.macroGrid.byteLength
-    );
-    this.gpu.device.queue.writeBuffer(
-      this.chunkPoolBuffer,
-      0,
-      this.chunks.chunkPool.buffer,
-      this.chunks.chunkPool.byteOffset,
-      this.chunks.chunkPool.byteLength
-    );
+    const { macroDirty, dirtySlots } = this.chunks.consumeDirtyUpdates();
+    if (macroDirty) {
+      this.macroGridShared.set(this.chunks.macroGrid);
+      this.gpu.device.queue.writeBuffer(
+        this.macroBuffer,
+        0,
+        this.chunks.macroGrid.buffer,
+        this.chunks.macroGrid.byteOffset,
+        this.chunks.macroGrid.byteLength
+      );
+    }
+
+    const chunkBytes = CHUNK_VOXEL_COUNT * 4;
+    for (const slot of dirtySlots) {
+      const startElem = slot * CHUNK_VOXEL_COUNT;
+      const byteOffset = startElem * 4;
+      this.chunkPoolShared.set(
+        this.chunks.chunkPool.subarray(startElem, startElem + CHUNK_VOXEL_COUNT),
+        startElem
+      );
+      this.gpu.device.queue.writeBuffer(
+        this.chunkPoolBuffer,
+        byteOffset,
+        this.chunks.chunkPool.buffer,
+        this.chunks.chunkPool.byteOffset + byteOffset,
+        chunkBytes
+      );
+    }
   }
 
   private updateMovementAndStreaming(dt: number) {
@@ -468,7 +512,7 @@ export class VoxelRenderer {
     const rCeil = Math.ceil(radius);
     const rSq = radius * radius;
     let changed = false;
-    const newParticles = [];
+    const newParticles: DebrisSpawn[] = [];
 
     for (let z = Math.max(0, hz - rCeil); z <= Math.min(WORLD_D - 1, hz + rCeil); z++) {
       for (let y = Math.max(0, hy - rCeil); y <= Math.min(WORLD_H - 1, hy + rCeil); y++) {
@@ -501,7 +545,7 @@ export class VoxelRenderer {
       }
     }
 
-    // 呼叫 Rust/WASM FEA 結構應力分析：同幀釋放 + 外殼均勻抽樣 + 剛體傾倒速度場
+    // 呼叫 Rust/WASM 材質承重 FEA + 連通分群：各群組獨立計算質心與傾倒方向
     if (changed && this.wasmPhysics) {
       const boxR = 14;
       const boxH = 34;
@@ -529,37 +573,66 @@ export class VoxelRenderer {
         }
       }
 
-      const collapsed = this.wasmPhysics.analyze_collapse(localVoxels, w, h, d, 5);
-      const items: Array<{ x: number; y: number; z: number; id: number; exposed: boolean }> = [];
+      const clusters = new Map<number, CollapseNode[]>();
 
       const isAirOrOut = (x: number, y: number, z: number) => {
         if (x < 0 || y < 0 || z < 0 || x >= WORLD_W || y >= WORLD_H || z >= WORLD_D) return true;
         return this.chunks.getVoxel(x, y, z) === 0;
       };
 
-      let sumX = 0;
-      let sumZ = 0;
-      for (let i = 0; i < collapsed.length; i += 3) {
-        const wx = minX + collapsed[i];
-        const wy = minY + collapsed[i + 1];
-        const wz = minZ + collapsed[i + 2];
+      const pushNode = (wx: number, wy: number, wz: number, cid: number) => {
         const matId = this.chunks.getVoxel(wx, wy, wz);
-        if (matId !== 0) {
-          const exposed =
-            isAirOrOut(wx + 1, wy, wz) || isAirOrOut(wx - 1, wy, wz) ||
-            isAirOrOut(wx, wy + 1, wz) || isAirOrOut(wx, wy - 1, wz) ||
-            isAirOrOut(wx, wy, wz + 1) || isAirOrOut(wx, wy, wz - 1);
-          items.push({ x: wx, y: wy, z: wz, id: matId, exposed });
-          sumX += wx;
-          sumZ += wz;
+        if (matId === 0) return;
+        const exposed =
+          isAirOrOut(wx + 1, wy, wz) || isAirOrOut(wx - 1, wy, wz) ||
+          isAirOrOut(wx, wy + 1, wz) || isAirOrOut(wx, wy - 1, wz) ||
+          isAirOrOut(wx, wy, wz + 1) || isAirOrOut(wx, wy, wz - 1);
+        let list = clusters.get(cid);
+        if (!list) {
+          list = [];
+          clusters.set(cid, list);
+        }
+        list.push({ x: wx, y: wy, z: wz, id: matId, exposed });
+      };
+
+      if (this.wasmPhysics.analyze_collapse_clusters) {
+        const packed = this.wasmPhysics.analyze_collapse_clusters(localVoxels, w, h, d, 5, false);
+        for (let i = 0; i < packed.length; i += 4) {
+          pushNode(minX + packed[i], minY + packed[i + 1], minZ + packed[i + 2], packed[i + 3]);
+        }
+      } else {
+        const flat = this.wasmPhysics.analyze_collapse(localVoxels, w, h, d, 5);
+        for (let i = 0; i < flat.length; i += 3) {
+          pushNode(minX + flat[i], minY + flat[i + 1], minZ + flat[i + 2], 0);
         }
       }
 
-      if (items.length > 0) {
-        const cx = sumX / items.length;
-        const cz = sumZ / items.length;
+      // 先同幀清除所有失去支撐的靜態體素，再依各群組外殼比例分配碎塊配額
+      const surfaces: Array<{ nodes: CollapseNode[]; surface: CollapseNode[] }> = [];
+      let totalSurface = 0;
+      for (const nodes of clusters.values()) {
+        for (const it of nodes) {
+          this.chunks.setVoxel(it.x, it.y, it.z, 0);
+        }
+        const surf = nodes.filter((it) => it.exposed);
+        surfaces.push({ nodes, surface: surf });
+        totalSurface += surf.length;
+      }
 
-        // 傾倒方向：朝向缺口側；若像樹木一樣對稱在炸點正上方，就順著點擊射線方向倒下
+      const totalBudget = Math.max(0, MAX_DEBRIS - newParticles.length);
+      for (const { nodes, surface } of surfaces) {
+        if (surface.length === 0 || totalSurface === 0) continue;
+
+        let sumX = 0;
+        let sumZ = 0;
+        for (const it of nodes) {
+          sumX += it.x;
+          sumZ += it.z;
+        }
+        const cx = sumX / nodes.length;
+        const cz = sumZ / nodes.length;
+
+        // 傾倒方向：朝向缺口側；若像樹木一樣對稱在炸點正上方，就順著射線方向倒下
         let tx = hx - cx;
         let tz = hz - cz;
         if (Math.hypot(tx, tz) < 0.8) {
@@ -570,17 +643,14 @@ export class VoxelRenderer {
         tx /= tLen;
         tz /= tLen;
 
-        // 1. 同一幀清除所有失去支撐的靜態體素（不再懸空定格）
-        for (const it of items) {
-          this.chunks.setVoxel(it.x, it.y, it.z, 0);
-        }
+        const remaining = Math.max(0, MAX_DEBRIS - newParticles.length);
+        const quota = Math.min(
+          remaining,
+          Math.max(1, Math.ceil((totalBudget * surface.length) / totalSurface))
+        );
+        const step = surface.length > quota ? surface.length / quota : 1;
 
-        // 2. 只從外殼體素均勻抽樣生成粒子，並用線性速度場模擬整塊傾斜
-        const surface = items.filter((it) => it.exposed);
-        const budget = Math.max(0, MAX_DEBRIS - newParticles.length);
-        const step = surface.length > budget && budget > 0 ? surface.length / budget : 1;
-
-        for (let i = 0; i < budget && Math.floor(i * step) < surface.length; i++) {
+        for (let i = 0; i < quota && Math.floor(i * step) < surface.length; i++) {
           const it = surface[Math.floor(i * step)];
           const hRel = Math.max(0, it.y - hy);
           const sideOffset = (it.x - cx) * tx + (it.z - cz) * tz;
