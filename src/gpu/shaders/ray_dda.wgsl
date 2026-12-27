@@ -9,7 +9,9 @@ struct Uniforms {
   camUp      : vec3f,
   pad3       : f32,
   camFwd     : vec3f,
-  gridSize   : f32,
+  pad4       : f32,
+  worldSize  : vec3f, // 256.0, 128.0, 256.0
+  pad5       : f32,
 };
 
 struct Debris {
@@ -18,8 +20,16 @@ struct Debris {
 };
 
 @group(0) @binding(0) var<uniform> u : Uniforms;
-@group(0) @binding(1) var<storage, read> voxels : array<u32>;
-@group(0) @binding(2) var<storage, read> debris : array<Debris>;
+@group(0) @binding(1) var<storage, read> macroGrid : array<u32>;
+@group(0) @binding(2) var<storage, read> chunkPool : array<u32>;
+@group(0) @binding(3) var<storage, read> debris : array<Debris>;
+
+const CHUNK_SIZE : i32 = 32;
+const CHUNK_VOXELS : i32 = 32768; // 32 * 32 * 32
+const WORLD_CX : i32 = 8;
+const WORLD_CY : i32 = 4;
+const WORLD_CZ : i32 = 8;
+const EMPTY_CHUNK : u32 = 0xffffffffu;
 
 struct VSOut {
   @builtin(position) pos : vec4f,
@@ -37,18 +47,33 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
   return out;
 }
 
-// 輕量級 3D 雜湊函數：幫每顆體素加上自然的色差
 fn hash3(p : vec3f) -> f32 {
   let q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
   let r = q + dot(q, q.yxz + 33.33);
   return fract((r.x + r.y) * r.z);
 }
 
-fn getVoxel(p : vec3i, s : i32) -> u32 {
-  if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= s || p.y >= s || p.z >= s) {
+fn getVoxel(p : vec3i) -> u32 {
+  let wx = i32(u.worldSize.x);
+  let wy = i32(u.worldSize.y);
+  let wz = i32(u.worldSize.z);
+  if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= wx || p.y >= wy || p.z >= wz) {
     return 0u;
   }
-  return voxels[p.x + p.y * s + p.z * s * s];
+
+  let cx = p.x >> 5u;
+  let cy = p.y >> 5u;
+  let cz = p.z >> 5u;
+  let slot = macroGrid[cx + cy * WORLD_CX + cz * WORLD_CX * WORLD_CY];
+  if (slot == EMPTY_CHUNK) {
+    return 0u;
+  }
+
+  let lx = p.x & 31;
+  let ly = p.y & 31;
+  let lz = p.z & 31;
+  let pIdx = i32(slot) * CHUNK_VOXELS + lx + ly * CHUNK_SIZE + lz * CHUNK_SIZE * CHUNK_SIZE;
+  return chunkPool[pIdx];
 }
 
 fn getVoxelColor(id : u32) -> vec3f {
@@ -85,8 +110,7 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   hit.found = false;
   hit.dist = 1e9;
 
-  let s = i32(u.gridSize);
-  let box = intersectBox(ro, rd, vec3f(0.0), vec3f(u.gridSize));
+  let box = intersectBox(ro, rd, vec3f(0.0), u.worldSize);
   if (box.y < max(box.x, 0.0)) {
     return hit;
   }
@@ -94,7 +118,7 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
   let tStart = max(box.x, 0.0) + 0.0001;
   let startPos = ro + rd * tStart;
 
-  var mapPos = vec3i(floor(clamp(startPos, vec3f(0.0), vec3f(u.gridSize - 0.001))));
+  var mapPos = vec3i(floor(clamp(startPos, vec3f(0.0), u.worldSize - vec3f(0.001))));
   let stepDir = vec3i(sign(rd));
   let deltaDist = abs(1.0 / max(abs(rd), vec3f(1e-6)));
 
@@ -106,21 +130,24 @@ fn traceVoxels(ro : vec3f, rd : vec3f, maxSteps : i32) -> Hit {
 
   var mask = vec3f(0.0);
   var t = tStart;
+  let wx = i32(u.worldSize.x);
+  let wy = i32(u.worldSize.y);
+  let wz = i32(u.worldSize.z);
 
   for (var i = 0; i < maxSteps; i++) {
     if (mapPos.x < 0 || mapPos.y < 0 || mapPos.z < 0 ||
-        mapPos.x >= s || mapPos.y >= s || mapPos.z >= s) {
+        mapPos.x >= wx || mapPos.y >= wy || mapPos.z >= wz) {
       break;
     }
 
-    let id = getVoxel(mapPos, s);
+    let id = getVoxel(mapPos);
     if (id != 0u) {
       hit.found = true;
       hit.id = id;
       hit.dist = t;
       hit.pos = ro + rd * t;
       if (i == 0) {
-        let center = vec3f(u.gridSize) * 0.5;
+        let center = u.worldSize * 0.5;
         let rel = (startPos - center) / center;
         let a = abs(rel);
         if (a.x > a.y && a.x > a.z) { hit.normal = vec3f(sign(rel.x), 0.0, 0.0); }
@@ -198,14 +225,14 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   let rd = normalize(u.camFwd + sx * u.camRight * 0.65 + sy * u.camUp * 0.65);
   let ro = u.camPos;
 
-  let sunAngle = u.time * 0.25 + 0.6;
+  let sunAngle = u.time * 0.2 + 0.6;
   let sunDir = normalize(vec3f(cos(sunAngle) * 0.7, 0.8, sin(sunAngle) * 0.7));
 
   let skyT = clamp(rd.y * 0.5 + 0.5, 0.0, 1.0);
-  var color = mix(vec3f(0.05, 0.07, 0.12), vec3f(0.18, 0.35, 0.62), skyT);
+  var color = mix(vec3f(0.04, 0.06, 0.12), vec3f(0.16, 0.32, 0.58), skyT);
   color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
 
-  var hit = traceVoxels(ro, rd, 256);
+  var hit = traceVoxels(ro, rd, 384);
   let dHit = traceDebris(ro, rd, hit.dist);
   if (dHit.found) {
     hit = dHit;
@@ -215,14 +242,12 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     var albedo = getVoxelColor(hit.id);
     var n = hit.normal;
 
-    // 1. 體素表面噪點：讓草地、泥土、岩石與樹葉更有手工層次感
     if (hit.id != 4u) {
       let cell = floor(hit.pos - n * 0.01);
       let jitter = (hash3(cell) - 0.5) * 0.14;
       albedo = clamp(albedo * (1.0 + jitter), vec3f(0.0), vec3f(1.0));
     }
 
-    // 2. 動態水面波紋：擾動頂面法線產生波光粼粼的反射
     var spec = 0.0;
     if (hit.id == 4u && n.y > 0.5) {
       let w1 = sin(hit.pos.x * 1.1 + u.time * 2.2) * cos(hit.pos.z * 0.9 - u.time * 1.7);
@@ -233,7 +258,7 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
     }
 
     let shadowHit = traceVoxels(hit.pos + hit.normal * 0.02, sunDir, 128);
-    let shadow = select(1.0, 0.25, shadowHit.found);
+    let shadow = select(1.0, 0.28, shadowHit.found);
 
     let ndl = max(dot(n, sunDir), 0.0);
     let hemi = n.y * 0.25 + 0.75;
