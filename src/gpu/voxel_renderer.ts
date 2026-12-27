@@ -27,6 +27,16 @@ type WasmPhysics = {
   ) => Uint32Array;
 };
 
+type CollapseItem = {
+  x: number;
+  y: number;
+  z: number;
+  id: number;
+  delay: number;
+  originX: number;
+  originZ: number;
+};
+
 const WORLD_W = WORLD_CHUNKS_X * CHUNK_SIZE; // 256
 const WORLD_H = WORLD_CHUNKS_Y * CHUNK_SIZE; // 128
 const WORLD_D = WORLD_CHUNKS_Z * CHUNK_SIZE; // 256
@@ -58,6 +68,9 @@ export class VoxelRenderer {
   private simHeader: Int32Array;
   private worker: Worker;
   private wasmPhysics: WasmPhysics | null = null;
+
+  // 延遲連鎖崩塌佇列
+  private collapseQueue: CollapseItem[] = [];
 
   // 128-bit 星區原點與串流中心 (單位: Chunk = 32 格)
   private originCX = 0;
@@ -362,9 +375,56 @@ export class VoxelRenderer {
         -500n + BigInt(this.originCZ)
       );
 
+      // 星區平移時清空舊崩塌佇列避免座標錯位
+      this.collapseQueue.length = 0;
+
       if (this.chunks.streamAround(this.originCX, this.originCZ)) {
         this.syncWorldBuffers();
       }
+    }
+  }
+
+  private processCollapseQueue(dt: number) {
+    if (this.collapseQueue.length === 0) return;
+
+    let queueChanged = false;
+    const spawned = [];
+    const maxPerFrame = 32; // 每 frame 最多崩落 32 顆，避免一次噴光撞到 MAX_DEBRIS
+
+    for (let i = this.collapseQueue.length - 1; i >= 0; i--) {
+      const item = this.collapseQueue[i];
+      item.delay -= dt;
+      if (item.delay <= 0 && spawned.length < maxPerFrame) {
+        this.collapseQueue.splice(i, 1);
+        if (this.chunks.getVoxel(item.x, item.y, item.z) !== 0) {
+          this.chunks.setVoxel(item.x, item.y, item.z, 0);
+          queueChanged = true;
+
+          // 給一點往爆炸缺口側微傾的水平初速度，讓倒塌更有方向感
+          const dx = item.originX - item.x;
+          const dz = item.originZ - item.z;
+          const dLen = Math.hypot(dx, dz) || 1;
+
+          spawned.push({
+            x: item.x + 0.5,
+            y: item.y + 0.5,
+            z: item.z + 0.5,
+            vx: (dx / dLen) * 1.2 + (Math.random() - 0.5) * 1.0,
+            vy: -0.8 + Math.random() * 0.6,
+            vz: (dz / dLen) * 1.2 + (Math.random() - 0.5) * 1.0,
+            size: 0.9,
+            id: item.id,
+            life: 4.5 + Math.random() * 1.5,
+          });
+        }
+      }
+    }
+
+    if (queueChanged) {
+      this.syncWorldBuffers();
+    }
+    if (spawned.length > 0) {
+      this.worker.postMessage({ type: 'spawn', particles: spawned });
     }
   }
 
@@ -496,10 +556,10 @@ export class VoxelRenderer {
       }
     }
 
-    // 呼叫 Rust/WASM FEA 結構應力分析：偵測失去支撐的樹冠或懸空方塊
+    // 呼叫 Rust/WASM FEA 結構應力分析：將失去支撐的方塊放入延遲崩塌佇列
     if (changed && this.wasmPhysics) {
-      const boxR = 12;
-      const boxH = 28;
+      const boxR = 14;
+      const boxH = 34;
       const minX = Math.max(0, hx - boxR);
       const maxX = Math.min(WORLD_W - 1, hx + boxR);
       const minY = Math.max(0, hy - 4);
@@ -524,28 +584,25 @@ export class VoxelRenderer {
         }
       }
 
-      // maxCantilever = 6：超過 6 格未受支撐就會應力斷裂
-      const collapsed = this.wasmPhysics.analyze_collapse(localVoxels, w, h, d, 6);
+      // maxCantilever = 5：超過 5 格未受支撐就會應力斷裂並連鎖崩塌
+      const collapsed = this.wasmPhysics.analyze_collapse(localVoxels, w, h, d, 5);
       for (let i = 0; i < collapsed.length; i += 3) {
         const wx = minX + collapsed[i];
         const wy = minY + collapsed[i + 1];
         const wz = minZ + collapsed[i + 2];
         const matId = this.chunks.getVoxel(wx, wy, wz);
         if (matId !== 0) {
-          this.chunks.setVoxel(wx, wy, wz, 0);
-          if (newParticles.length < MAX_DEBRIS) {
-            newParticles.push({
-              x: wx + 0.5,
-              y: wy + 0.5,
-              z: wz + 0.5,
-              vx: (Math.random() - 0.5) * 3.5,
-              vy: 1.5 + Math.random() * 2.5,
-              vz: (Math.random() - 0.5) * 3.5,
-              size: 0.45,
-              id: matId,
-              life: 2.8 + Math.random() * 1.5,
-            });
-          }
+          // 依距離爆炸點與高度計算延遲，做出應力波從地基往上裂開的感覺
+          const dist = Math.hypot(wx - hx, wy - hy, wz - hz);
+          this.collapseQueue.push({
+            x: wx,
+            y: wy,
+            z: wz,
+            id: matId,
+            delay: dist * 0.025 + Math.max(0, wy - hy) * 0.015,
+            originX: hx,
+            originZ: hz,
+          });
         }
       }
     }
@@ -563,6 +620,7 @@ export class VoxelRenderer {
     const dt = this.lastTime > 0 ? Math.min(0.1, timeSec - this.lastTime) : 0.016;
     this.lastTime = timeSec;
     this.updateMovementAndStreaming(dt);
+    this.processCollapseQueue(dt);
 
     const { device, context, canvas } = this.gpu;
     const { camPos, camFwd, camRight, camUp, cameraWorld } = this.getCameraBasis();
@@ -571,7 +629,9 @@ export class VoxelRenderer {
       this.lastHudUpdate = timeSec;
       const tick = Atomics.load(this.simHeader, 1);
       const wasmStatus = this.wasmPhysics ? 'WASM:ON' : 'WASM:OFF';
-      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Tick: ${tick} | ${wasmStatus}`;
+      const qLen = this.collapseQueue.length;
+      const qInfo = qLen > 0 ? ` | CollapseQ: ${qLen}` : '';
+      this.hudCoordEl.textContent = `${formatWorldPos(cameraWorld)} | Chunks: ${this.chunks.activeChunkCount}/${this.chunks.maxChunks} | Tick: ${tick} | ${wasmStatus}${qInfo}`;
     }
 
     const activeDebrisCount = Atomics.load(this.simHeader, 0);
