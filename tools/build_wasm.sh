@@ -26,3 +26,4 @@ fi
 wasm-pack build crates/core-physics --target web --out-dir ../../public/wasm --release
 
 echo "✅ WASM 編譯完成：public/wasm/"
+rm -f public/wasm/.gitignore
