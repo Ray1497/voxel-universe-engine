@@ -138,8 +138,8 @@ export class VoxelRenderer {
       headerSab,
     });
 
-    // 非同步載入 Rust/WASM 物理核心
-    const wasmUrl = `${import.meta.env.BASE_URL}wasm/core_physics.js`;
+    // 非同步載入 Rust/WASM 物理核心（從網頁根目錄解析，避免誤抓 /assets/wasm/）
+    const wasmUrl = new URL('./wasm/core_physics.js', window.location.href).href;
     import(/* @vite-ignore */ wasmUrl)
       .then(async (mod) => {
         await mod.default();
