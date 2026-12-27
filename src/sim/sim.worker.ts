@@ -21,6 +21,17 @@ const WORLD_H = 128;
 const WORLD_D = 256;
 const EMPTY_CHUNK = 0xffffffff;
 
+// 對照 ray_dda.wgsl 裡碎塊的尺寸定義：
+// 若 Shader 把 size 當完整邊長 (box half-extent = size * 0.5)，保留 0.5；
+// 若 Shader 把 size 當半寬 / 半徑，改成 1.0。
+const SIZE_TO_RADIUS = 0.5;
+
+const GRAVITY = -20.0;
+const FLOOR_BOUNCE = 0.18;
+const WALL_BOUNCE = 0.20;
+const GROUND_FRICTION = 0.78;
+const STOP_VY_THRESHOLD = 2.0;
+
 // 相容舊版單層與新版雙層稀疏網格
 let useSparse = false;
 let gridSize = 64;
@@ -60,23 +71,39 @@ function getVoxel(x: number, y: number, z: number): number {
   return voxels[ix + iy * gridSize + iz * gridSize * gridSize];
 }
 
+function insertParticle(p: DebrisParticle) {
+  if (pool.length < MAX_DEBRIS) {
+    pool.push(p);
+    return;
+  }
+  // 池滿時優先覆蓋剩餘壽命最短（最舊／已倒在地上準備消失）的粒子，避免新崩塌直接蒸發
+  let oldestIdx = 0;
+  let minLife = pool[0].life;
+  for (let i = 1; i < pool.length; i++) {
+    if (pool[i].life < minLife) {
+      minLife = pool[i].life;
+      oldestIdx = i;
+    }
+  }
+  pool[oldestIdx] = p;
+}
+
 function stepPhysics(dt: number) {
   if ((!voxels && !chunkPool) || !debrisOut || !header) return;
 
-  const gravity = -28.0;
   const active: DebrisParticle[] = [];
 
   for (const p of pool) {
     p.life -= dt;
     if (p.life <= 0) continue;
 
-    p.vy += gravity * dt;
+    p.vy += GRAVITY * dt;
 
-    // 依速度決定子步數，避免高速碎片直接穿過薄體素層
+    // 依速度決定子步數，避免高速碎片穿過薄體素層
     const speed = Math.hypot(p.vx, p.vy, p.vz);
     const steps = Math.min(4, Math.max(1, Math.ceil((speed * dt) / 0.45)));
     const subDt = dt / steps;
-    const r = Math.max(0.15, p.size * 0.85);
+    const r = Math.max(0.12, p.size * SIZE_TO_RADIUS);
 
     for (let s = 0; s < steps; s++) {
       // Y 軸碰撞
@@ -85,10 +112,13 @@ function stepPhysics(dt: number) {
       if (getVoxel(p.x, checkY, p.z) !== 0) {
         if (p.vy < 0) {
           p.y = Math.floor(checkY) + 1.0 + r;
+          p.vy = Math.abs(p.vy) < STOP_VY_THRESHOLD ? 0 : -p.vy * FLOOR_BOUNCE;
+          p.vx *= GROUND_FRICTION;
+          p.vz *= GROUND_FRICTION;
+        } else {
+          p.y = Math.floor(checkY) - r;
+          p.vy = -p.vy * FLOOR_BOUNCE;
         }
-        p.vy = Math.abs(p.vy) < 1.2 ? 0 : -p.vy * 0.42;
-        p.vx *= 0.82;
-        p.vz *= 0.82;
       } else {
         p.y = nextY;
       }
@@ -97,7 +127,8 @@ function stepPhysics(dt: number) {
       const nextX = p.x + p.vx * subDt;
       const checkX = p.vx < 0 ? nextX - r : nextX + r;
       if (getVoxel(checkX, p.y, p.z) !== 0) {
-        p.vx = -p.vx * 0.45;
+        p.x = p.vx < 0 ? Math.floor(checkX) + 1.0 + r : Math.floor(checkX) - r;
+        p.vx = Math.abs(p.vx) < 0.5 ? 0 : -p.vx * WALL_BOUNCE;
       } else {
         p.x = nextX;
       }
@@ -106,7 +137,8 @@ function stepPhysics(dt: number) {
       const nextZ = p.z + p.vz * subDt;
       const checkZ = p.vz < 0 ? nextZ - r : nextZ + r;
       if (getVoxel(p.x, p.y, checkZ) !== 0) {
-        p.vz = -p.vz * 0.45;
+        p.z = p.vz < 0 ? Math.floor(checkZ) + 1.0 + r : Math.floor(checkZ) - r;
+        p.vz = Math.abs(p.vz) < 0.5 ? 0 : -p.vz * WALL_BOUNCE;
       } else {
         p.z = nextZ;
       }
@@ -123,10 +155,14 @@ function stepPhysics(dt: number) {
     if (i < active.length) {
       const p = active[i];
       const fade = Math.min(1, p.life);
+      const visSize = p.size * fade;
+      // 縮小時往下微移中心，讓方塊底面維持貼地而不是懸空縮小
+      const sinkOffset = (p.size - visSize) * SIZE_TO_RADIUS;
+
       debrisOut[base + 0] = p.x;
-      debrisOut[base + 1] = p.y;
+      debrisOut[base + 1] = p.y - sinkOffset;
       debrisOut[base + 2] = p.z;
-      debrisOut[base + 3] = p.size * fade;
+      debrisOut[base + 3] = visSize;
       debrisOut[base + 4] = p.id;
       debrisOut[base + 5] = 1.0;
     } else {
@@ -160,9 +196,7 @@ self.onmessage = (e: MessageEvent) => {
     setInterval(() => stepPhysics(fixedDt), 1000 / 60);
   } else if (msg.type === 'spawn') {
     for (const p of msg.particles as DebrisParticle[]) {
-      if (pool.length < MAX_DEBRIS) {
-        pool.push(p);
-      }
+      insertParticle(p);
     }
   }
 };
