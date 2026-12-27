@@ -52,6 +52,14 @@ export class VoxelRenderer {
     this.gpu = gpu;
     const { device, format, canvas } = gpu;
 
+    const hud = document.getElementById('hud');
+    const showError = (msg: string) => {
+      if (hud) {
+        hud.style.color = '#ff6b6b';
+        hud.innerHTML += `<br>[GPU錯誤] ${msg}`;
+      }
+    };
+
     this.voxels = generateVoxelIsland(GRID_SIZE);
     this.voxelCount = this.voxels.length;
     this.voxelBuffer = createStorageBuffer(device, this.voxels);
@@ -64,6 +72,17 @@ export class VoxelRenderer {
 
     const shaderModule = device.createShaderModule({ code: rayDdaWgsl });
 
+    // 1. 檢查 WGSL 著色器編譯錯誤並直接印在手機螢幕上
+    shaderModule.getCompilationInfo().then((info) => {
+      for (const m of info.messages) {
+        if (m.type === 'error') {
+          showError(`第 ${m.lineNum} 行: ${m.message}`);
+        }
+      }
+    });
+
+    // 2. 攔截 BindGroup / Pipeline 驗證錯誤
+    device.pushErrorScope('validation');
     this.pipeline = device.createRenderPipeline({
       layout: 'auto',
       vertex: { module: shaderModule, entryPoint: 'vs_main' },
@@ -78,6 +97,9 @@ export class VoxelRenderer {
         { binding: 1, resource: { buffer: this.voxelBuffer } },
         { binding: 2, resource: { buffer: this.debrisBuffer } },
       ],
+    });
+    device.popErrorScope().then((err) => {
+      if (err) showError(err.message);
     });
 
     canvas.style.cursor = 'grab';
