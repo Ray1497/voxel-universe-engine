@@ -111,7 +111,8 @@ fn traceChunkDDA(
   var hit : Hit;
   hit.found = false;
 
-  let startPos = clamp(ro + rd * (tEntry + 0.0005), bmin + vec3f(0.0001), bmax - vec3f(0.0001));
+  // 微調邊界偏移至 0.001，避免相鄰 Chunk 接縫處出現細線破圖
+  let startPos = clamp(ro + rd * (tEntry + 0.001), bmin + vec3f(0.0001), bmax - vec3f(0.0001));
   var mapPos = vec3i(floor(startPos));
 
   var sideDist = vec3f(
@@ -125,7 +126,8 @@ fn traceChunkDDA(
   var mask = vec3f(0.0);
   var t = tEntry;
 
-  for (var i = 0; i < 64; i++) {
+  // 完整對角線上限 96 步 (32 + 32 + 32)，避免斜視角提早 break 破圖
+  for (var i = 0; i < 96; i++) {
     if (mapPos.x < cMin.x || mapPos.y < cMin.y || mapPos.z < cMin.z ||
         mapPos.x >= cMax.x || mapPos.y >= cMax.y || mapPos.z >= cMax.z) {
       break;
@@ -302,7 +304,8 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   var color = mix(vec3f(0.04, 0.06, 0.12), vec3f(0.16, 0.32, 0.58), skyT);
   color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
 
-  var hit = traceVoxels(ro, rd, 24);
+  // 拉高至 28 步，確保斜角最遠端的浮島也不會被截斷
+  var hit = traceVoxels(ro, rd, 28);
   let dHit = traceDebris(ro, rd, hit.dist);
   if (dHit.found) {
     hit = dHit;
