@@ -97,7 +97,7 @@ struct Hit {
   dist   : f32,
 };
 
-// 在單一非空 32³ Chunk 內執行細部體素 DDA
+// 在單一非空 32³ Chunk 內執行細部體素 DDA（64 步安全上限 + if/else 法線）
 fn traceChunkDDA(
   slot : u32,
   ro : vec3f,
@@ -126,7 +126,7 @@ fn traceChunkDDA(
   var mask = vec3f(0.0);
   var t = tEntry;
 
-  for (var i = 0; i < 96; i++) {
+  for (var i = 0; i < 64; i++) {
     if (mapPos.x < cMin.x || mapPos.y < cMin.y || mapPos.z < cMin.z ||
         mapPos.x >= cMax.x || mapPos.y >= cMax.y || mapPos.z >= cMax.z) {
       break;
@@ -139,10 +139,10 @@ fn traceChunkDDA(
       hit.dist = t;
       hit.pos = ro + rd * t;
       if (i == 0) {
-		  hit.normal = entryNormal;
-		} else {
-		  hit.normal = -vec3f(stepDir) * mask;
-		}
+        hit.normal = entryNormal;
+      } else {
+        hit.normal = -vec3f(stepDir) * mask;
+      }
       return hit;
     }
 
@@ -175,7 +175,7 @@ fn traceChunkDDA(
   return hit;
 }
 
-// 兩層式 Macro-Grid 跳躍：遇到空 32³ 區塊直接一整塊跳過！
+// 兩層式 Macro-Grid 跳躍：遇到空 32³ 區塊直接一整塊跳過
 fn traceVoxels(ro : vec3f, rd : vec3f, maxMacroSteps : i32) -> Hit {
   var hit : Hit;
   hit.found = false;
@@ -304,7 +304,6 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   var color = mix(vec3f(0.04, 0.06, 0.12), vec3f(0.16, 0.32, 0.58), skyT);
   color += vec3f(1.0, 0.9, 0.7) * pow(max(dot(rd, sunDir), 0.0), 64.0) * 0.6;
 
-  // Macro steps 只要 24 步就能貫穿整個 8×4×8 的星際群島！
   var hit = traceVoxels(ro, rd, 24);
   let dHit = traceDebris(ro, rd, hit.dist);
   if (dHit.found) {
@@ -330,7 +329,6 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
       albedo = mix(albedo, skyRefl, 0.35);
     }
 
-    // 陰影射線同樣受益於 Macro-Grid 跳躍，只要 10 步
     let shadowHit = traceVoxels(hit.pos + hit.normal * 0.05, sunDir, 10);
     let shadow = select(1.0, 0.28, shadowHit.found);
 
