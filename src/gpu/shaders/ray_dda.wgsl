@@ -37,6 +37,13 @@ fn vs_main(@builtin(vertex_index) vid : u32) -> VSOut {
   return out;
 }
 
+// 輕量級 3D 雜湊函數：幫每顆體素加上自然的色差
+fn hash3(p : vec3f) -> f32 {
+  let q = fract(p * vec3f(0.1031, 0.1030, 0.0973));
+  let r = q + dot(q, q.yxz + 33.33);
+  return fract((r.x + r.y) * r.z);
+}
+
 fn getVoxel(p : vec3i, s : i32) -> u32 {
   if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= s || p.y >= s || p.z >= s) {
     return 0u;
@@ -46,12 +53,12 @@ fn getVoxel(p : vec3i, s : i32) -> u32 {
 
 fn getVoxelColor(id : u32) -> vec3f {
   switch (id) {
-    case 1u: { return vec3f(0.24, 0.68, 0.28); }
-    case 2u: { return vec3f(0.46, 0.30, 0.18); }
-    case 3u: { return vec3f(0.42, 0.44, 0.48); }
-    case 4u: { return vec3f(0.12, 0.48, 0.85); }
-    case 5u: { return vec3f(0.35, 0.22, 0.12); }
-    case 6u: { return vec3f(0.18, 0.55, 0.22); }
+    case 1u: { return vec3f(0.24, 0.68, 0.28); } // 草地
+    case 2u: { return vec3f(0.46, 0.30, 0.18); } // 泥土
+    case 3u: { return vec3f(0.42, 0.44, 0.48); } // 岩石
+    case 4u: { return vec3f(0.10, 0.46, 0.82); } // 水
+    case 5u: { return vec3f(0.35, 0.22, 0.12); } // 樹幹
+    case 6u: { return vec3f(0.18, 0.55, 0.22); } // 樹葉
     default: { return vec3f(1.0, 0.0, 1.0); }
   }
 }
@@ -205,18 +212,36 @@ fn fs_main(@builtin(position) fragCoord : vec4f) -> @location(0) vec4f {
   }
 
   if (hit.found) {
-    let albedo = getVoxelColor(hit.id);
+    var albedo = getVoxelColor(hit.id);
+    var n = hit.normal;
+
+    // 1. 體素表面噪點：讓草地、泥土、岩石與樹葉更有手工層次感
+    if (hit.id != 4u) {
+      let cell = floor(hit.pos - n * 0.01);
+      let jitter = (hash3(cell) - 0.5) * 0.14;
+      albedo = clamp(albedo * (1.0 + jitter), vec3f(0.0), vec3f(1.0));
+    }
+
+    // 2. 動態水面波紋：擾動頂面法線產生波光粼粼的反射
+    var spec = 0.0;
+    if (hit.id == 4u && n.y > 0.5) {
+      let w1 = sin(hit.pos.x * 1.1 + u.time * 2.2) * cos(hit.pos.z * 0.9 - u.time * 1.7);
+      let w2 = sin((hit.pos.x + hit.pos.z) * 0.8 - u.time * 2.8);
+      n = normalize(vec3f(w1 * 0.08, 1.0, w2 * 0.08));
+      let skyRefl = mix(vec3f(0.08, 0.14, 0.24), vec3f(0.32, 0.55, 0.85), clamp(reflect(rd, n).y, 0.0, 1.0));
+      albedo = mix(albedo, skyRefl, 0.35);
+    }
+
     let shadowHit = traceVoxels(hit.pos + hit.normal * 0.02, sunDir, 128);
     let shadow = select(1.0, 0.25, shadowHit.found);
 
-    let ndl = max(dot(hit.normal, sunDir), 0.0);
-    let hemi = hit.normal.y * 0.25 + 0.75;
+    let ndl = max(dot(n, sunDir), 0.0);
+    let hemi = n.y * 0.25 + 0.75;
     let diff = ndl * shadow;
 
-    var spec = 0.0;
     if (hit.id == 4u) {
       let halfV = normalize(sunDir - rd);
-      spec = pow(max(dot(hit.normal, halfV), 0.0), 32.0) * 0.8 * shadow;
+      spec = pow(max(dot(n, halfV), 0.0), 48.0) * 1.1 * shadow;
     }
 
     let f = fract(hit.pos);
