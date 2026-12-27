@@ -2,6 +2,16 @@ import type { GpuContext } from './context';
 import { createStorageBuffer, createUniformBuffer, generateVoxelIsland, GRID_SIZE } from './buffers';
 import rayDdaWgsl from './shaders/ray_dda.wgsl?raw';
 
+const MAX_DEBRIS = 64;
+
+interface DebrisParticle {
+  x: number; y: number; z: number;
+  vx: number; vy: number; vz: number;
+  size: number;
+  id: number;
+  life: number;
+}
+
 const sub = (a: number[], b: number[]) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const cross = (a: number[], b: number[]) => [
   a[1] * b[2] - a[2] * b[1],
@@ -19,8 +29,11 @@ export class VoxelRenderer {
   private bindGroup: GPUBindGroup;
   private uniformBuffer: GPUBuffer;
   private voxelBuffer: GPUBuffer;
+  private debrisBuffer: GPUBuffer;
   private voxels: Uint32Array;
-  private uniformData = new Float32Array(20); // 80 bytes (16-byte aligned)
+  private debrisPool: DebrisParticle[] = [];
+  private debrisGpuData = new Float32Array(MAX_DEBRIS * 8); // 每個 Debris 佔 2 個 vec4f (8 floats)
+  private uniformData = new Float32Array(20);
 
   private yaw = 0.7;
   private pitch = 0.5;
@@ -31,6 +44,7 @@ export class VoxelRenderer {
   private lastY = 0;
   private downX = 0;
   private downY = 0;
+  private lastTime = 0;
 
   public readonly voxelCount: number;
 
@@ -42,6 +56,11 @@ export class VoxelRenderer {
     this.voxelCount = this.voxels.length;
     this.voxelBuffer = createStorageBuffer(device, this.voxels);
     this.uniformBuffer = createUniformBuffer(device, this.uniformData.byteLength);
+
+    this.debrisBuffer = device.createBuffer({
+      size: this.debrisGpuData.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
 
     const shaderModule = device.createShaderModule({ code: rayDdaWgsl });
 
@@ -57,10 +76,10 @@ export class VoxelRenderer {
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
         { binding: 1, resource: { buffer: this.voxelBuffer } },
+        { binding: 2, resource: { buffer: this.debrisBuffer } },
       ],
     });
 
-    // 相機拖曳旋轉 + 點擊破壞體素
     canvas.style.cursor = 'grab';
     canvas.addEventListener('pointerdown', (e) => {
       this.dragging = true;
@@ -73,7 +92,6 @@ export class VoxelRenderer {
     });
     window.addEventListener('pointerup', (e) => {
       if (this.dragging && !this.moved) {
-        // 沒拖曳 = 單純點擊，觸發射線炸毀體素
         this.blastAtScreenPos(e.clientX, e.clientY, 2.6);
       }
       this.dragging = false;
@@ -116,7 +134,6 @@ export class VoxelRenderer {
     return this.voxels[x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE];
   }
 
-  // CPU 端 3D DDA 射線檢測：回傳擊中的體素整數座標
   private raycastVoxel(ro: number[], rd: number[], maxSteps = 128): [number, number, number] | null {
     const invD = rd.map((c) => 1 / (Math.abs(c) < 1e-6 ? 1e-6 : c));
     let tmin = -Infinity;
@@ -163,7 +180,6 @@ export class VoxelRenderer {
     return null;
   }
 
-  // 點擊螢幕炸出球形坑洞並即時寫回 GPU
   private blastAtScreenPos(clientX: number, clientY: number, radius: number) {
     const rect = this.gpu.canvas.getBoundingClientRect();
     const uvX = ((clientX - rect.left) / rect.width) * 2 - 1;
@@ -193,9 +209,26 @@ export class VoxelRenderer {
           const dx = x - hx, dy = y - hy, dz = z - hz;
           if (dx * dx + dy * dy + dz * dz <= rSq) {
             const idx = x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE;
-            if (this.voxels[idx] !== 0) {
+            const matId = this.voxels[idx];
+            if (matId !== 0) {
               this.voxels[idx] = 0;
               changed = true;
+
+              // 生成帶爆炸初速度的碎塊粒子
+              if (this.debrisPool.length < MAX_DEBRIS && Math.random() < 0.7) {
+                const len = Math.hypot(dx, dy, dz) || 1;
+                this.debrisPool.push({
+                  x: x + 0.5,
+                  y: y + 0.5,
+                  z: z + 0.5,
+                  vx: (dx / len) * (4 + Math.random() * 6) + (Math.random() - 0.5) * 3,
+                  vy: Math.max(2, (dy / len) * 6 + 6 + Math.random() * 5),
+                  vz: (dz / len) * (4 + Math.random() * 6) + (Math.random() - 0.5) * 3,
+                  size: 0.25 + Math.random() * 0.2,
+                  id: matId,
+                  life: 2.5 + Math.random() * 2.0,
+                });
+              }
             }
           }
         }
@@ -213,7 +246,72 @@ export class VoxelRenderer {
     }
   }
 
+  private updatePhysics(dt: number) {
+    const gravity = -28.0;
+    const active: DebrisParticle[] = [];
+
+    for (const p of this.debrisPool) {
+      p.life -= dt;
+      if (p.life <= 0) continue;
+
+      p.vy += gravity * dt;
+
+      // Y 軸移動與體素地面碰撞彈跳
+      const nextY = p.y + p.vy * dt;
+      if (this.getVoxel(Math.floor(p.x), Math.floor(nextY - p.size), Math.floor(p.z)) !== 0) {
+        p.vy = -p.vy * 0.45;
+        p.vx *= 0.78;
+        p.vz *= 0.78;
+      } else {
+        p.y = nextY;
+      }
+
+      // X/Z 軸移動與側邊碰撞
+      const nextX = p.x + p.vx * dt;
+      if (this.getVoxel(Math.floor(nextX), Math.floor(p.y), Math.floor(p.z)) !== 0) {
+        p.vx = -p.vx * 0.5;
+      } else {
+        p.x = nextX;
+      }
+
+      const nextZ = p.z + p.vz * dt;
+      if (this.getVoxel(Math.floor(p.x), Math.floor(p.y), Math.floor(nextZ)) !== 0) {
+        p.vz = -p.vz * 0.5;
+      } else {
+        p.z = nextZ;
+      }
+
+      active.push(p);
+    }
+
+    this.debrisPool = active;
+
+    // 寫入 GPU Buffer
+    const d = this.debrisGpuData;
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      const base = i * 8;
+      if (i < active.length) {
+        const p = active[i];
+        const fade = Math.min(1, p.life); // 快消失時縮小
+        d[base + 0] = p.x;
+        d[base + 1] = p.y;
+        d[base + 2] = p.z;
+        d[base + 3] = p.size * fade;
+        d[base + 4] = p.id;
+        d[base + 5] = 1.0;
+      } else {
+        d[base + 5] = 0.0;
+      }
+    }
+
+    this.gpu.device.queue.writeBuffer(this.debrisBuffer, 0, d);
+  }
+
   public render(timeSec: number) {
+    const dt = this.lastTime === 0 ? 0.016 : Math.min(0.05, timeSec - this.lastTime);
+    this.lastTime = timeSec;
+    this.updatePhysics(dt);
+
     const { device, context, canvas } = this.gpu;
     const { camPos, camFwd, camRight, camUp } = this.getCameraBasis();
 
@@ -221,6 +319,7 @@ export class VoxelRenderer {
     u[0] = canvas.width;
     u[1] = canvas.height;
     u[2] = timeSec;
+    u[3] = this.debrisPool.length;
     u[4] = camPos[0]; u[5] = camPos[1]; u[6] = camPos[2];
     u[8] = camRight[0]; u[9] = camRight[1]; u[10] = camRight[2];
     u[12] = camUp[0]; u[13] = camUp[1]; u[14] = camUp[2];
