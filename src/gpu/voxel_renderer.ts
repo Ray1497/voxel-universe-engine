@@ -1,16 +1,7 @@
 import type { GpuContext } from './context';
 import { createStorageBuffer, createUniformBuffer, generateVoxelIsland, GRID_SIZE } from './buffers';
+import { createSharedSimBuffers, MAX_DEBRIS } from '../sim/shared_state';
 import rayDdaWgsl from './shaders/ray_dda.wgsl?raw';
-
-const MAX_DEBRIS = 64;
-
-interface DebrisParticle {
-  x: number; y: number; z: number;
-  vx: number; vy: number; vz: number;
-  size: number;
-  id: number;
-  life: number;
-}
 
 const sub = (a: number[], b: number[]) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
 const cross = (a: number[], b: number[]) => [
@@ -30,9 +21,13 @@ export class VoxelRenderer {
   private uniformBuffer: GPUBuffer;
   private voxelBuffer: GPUBuffer;
   private debrisBuffer: GPUBuffer;
+
+  // SharedArrayBuffer 共享記憶體視圖（零拷貝同步）
   private voxels: Uint32Array;
-  private debrisPool: DebrisParticle[] = [];
-  private debrisGpuData = new Float32Array(MAX_DEBRIS * 8); // 每個 Debris 佔 2 個 vec4f (8 floats)
+  private debrisGpuData: Float32Array;
+  private simHeader: Int32Array;
+  private worker: Worker;
+
   private uniformData = new Float32Array(20);
 
   private yaw = 0.7;
@@ -44,7 +39,6 @@ export class VoxelRenderer {
   private lastY = 0;
   private downX = 0;
   private downY = 0;
-  private lastTime = 0;
 
   public readonly voxelCount: number;
 
@@ -60,19 +54,36 @@ export class VoxelRenderer {
       }
     };
 
-    this.voxels = generateVoxelIsland(GRID_SIZE);
-    this.voxelCount = this.voxels.length;
+    // 1. 生成 64³ 島嶼並建立 SharedArrayBuffer 共享給物理 Worker
+    const initialVoxels = generateVoxelIsland(GRID_SIZE);
+    this.voxelCount = initialVoxels.length;
+
+    const { voxelSab, debrisSab, headerSab } = createSharedSimBuffers(this.voxelCount);
+    this.voxels = new Uint32Array(voxelSab);
+    this.voxels.set(initialVoxels);
+    this.debrisGpuData = new Float32Array(debrisSab);
+    this.simHeader = new Int32Array(headerSab);
+
+    // 2. 啟動獨立的物理 Worker（60Hz 固定步長 Tick）
+    this.worker = new Worker(new URL('../sim/sim.worker.ts', import.meta.url), { type: 'module' });
+    this.worker.postMessage({
+      type: 'init',
+      gridSize: GRID_SIZE,
+      voxelSab,
+      debrisSab,
+      headerSab,
+    });
+
+    // 3. 建立 GPU Buffers
     this.voxelBuffer = createStorageBuffer(device, this.voxels);
     this.uniformBuffer = createUniformBuffer(device, this.uniformData.byteLength);
-
     this.debrisBuffer = device.createBuffer({
       size: this.debrisGpuData.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
 
+    // 4. 編譯 WGSL 並攔截錯誤（方便手機除錯）
     const shaderModule = device.createShaderModule({ code: rayDdaWgsl });
-
-    // 1. 檢查 WGSL 著色器編譯錯誤並直接印在手機螢幕上
     shaderModule.getCompilationInfo().then((info) => {
       for (const m of info.messages) {
         if (m.type === 'error') {
@@ -81,7 +92,6 @@ export class VoxelRenderer {
       }
     });
 
-    // 2. 攔截 BindGroup / Pipeline 驗證錯誤
     device.pushErrorScope('validation');
     this.pipeline = device.createRenderPipeline({
       layout: 'auto',
@@ -102,6 +112,7 @@ export class VoxelRenderer {
       if (err) showError(err.message);
     });
 
+    // 5. 相機控制與點擊破壞
     canvas.style.cursor = 'grab';
     canvas.addEventListener('pointerdown', (e) => {
       this.dragging = true;
@@ -224,6 +235,7 @@ export class VoxelRenderer {
     const rCeil = Math.ceil(radius);
     const rSq = radius * radius;
     let changed = false;
+    const newParticles = [];
 
     for (let z = Math.max(0, hz - rCeil); z <= Math.min(GRID_SIZE - 1, hz + rCeil); z++) {
       for (let y = Math.max(0, hy - rCeil); y <= Math.min(GRID_SIZE - 1, hy + rCeil); y++) {
@@ -233,12 +245,13 @@ export class VoxelRenderer {
             const idx = x + y * GRID_SIZE + z * GRID_SIZE * GRID_SIZE;
             const matId = this.voxels[idx];
             if (matId !== 0) {
+              // 直接修改 SharedArrayBuffer（Worker 碰撞偵測會立刻看到這個破洞）
               this.voxels[idx] = 0;
               changed = true;
 
-              if (this.debrisPool.length < MAX_DEBRIS && Math.random() < 0.7) {
+              if (newParticles.length < MAX_DEBRIS && Math.random() < 0.7) {
                 const len = Math.hypot(dx, dy, dz) || 1;
-                this.debrisPool.push({
+                newParticles.push({
                   x: x + 0.5,
                   y: y + 0.5,
                   z: z + 0.5,
@@ -265,79 +278,25 @@ export class VoxelRenderer {
         this.voxels.byteLength
       );
     }
-  }
 
-  private updatePhysics(dt: number) {
-    const gravity = -28.0;
-    const active: DebrisParticle[] = [];
-
-    for (const p of this.debrisPool) {
-      p.life -= dt;
-      if (p.life <= 0) continue;
-
-      p.vy += gravity * dt;
-
-      const nextY = p.y + p.vy * dt;
-      if (this.getVoxel(Math.floor(p.x), Math.floor(nextY - p.size), Math.floor(p.z)) !== 0) {
-        p.vy = -p.vy * 0.45;
-        p.vx *= 0.78;
-        p.vz *= 0.78;
-      } else {
-        p.y = nextY;
-      }
-
-      const nextX = p.x + p.vx * dt;
-      if (this.getVoxel(Math.floor(nextX), Math.floor(p.y), Math.floor(p.z)) !== 0) {
-        p.vx = -p.vx * 0.5;
-      } else {
-        p.x = nextX;
-      }
-
-      const nextZ = p.z + p.vz * dt;
-      if (this.getVoxel(Math.floor(p.x), Math.floor(p.y), Math.floor(nextZ)) !== 0) {
-        p.vz = -p.vz * 0.5;
-      } else {
-        p.z = nextZ;
-      }
-
-      active.push(p);
+    if (newParticles.length > 0) {
+      this.worker.postMessage({ type: 'spawn', particles: newParticles });
     }
-
-    this.debrisPool = active;
-
-    const d = this.debrisGpuData;
-    for (let i = 0; i < MAX_DEBRIS; i++) {
-      const base = i * 8;
-      if (i < active.length) {
-        const p = active[i];
-        const fade = Math.min(1, p.life);
-        d[base + 0] = p.x;
-        d[base + 1] = p.y;
-        d[base + 2] = p.z;
-        d[base + 3] = p.size * fade;
-        d[base + 4] = p.id;
-        d[base + 5] = 1.0;
-      } else {
-        d[base + 5] = 0.0;
-      }
-    }
-
-    this.gpu.device.queue.writeBuffer(this.debrisBuffer, 0, d);
   }
 
   public render(timeSec: number) {
-    const dt = this.lastTime === 0 ? 0.016 : Math.min(0.05, timeSec - this.lastTime);
-    this.lastTime = timeSec;
-    this.updatePhysics(dt);
-
     const { device, context, canvas } = this.gpu;
     const { camPos, camFwd, camRight, camUp } = this.getCameraBasis();
+
+    // 直接從 SharedArrayBuffer 零拷貝讀取 Worker 最新算好的碎塊數量與座標
+    const activeDebrisCount = Atomics.load(this.simHeader, 0);
+    device.queue.writeBuffer(this.debrisBuffer, 0, this.debrisGpuData);
 
     const u = this.uniformData;
     u[0] = canvas.width;
     u[1] = canvas.height;
     u[2] = timeSec;
-    u[3] = this.debrisPool.length;
+    u[3] = activeDebrisCount;
     u[4] = camPos[0]; u[5] = camPos[1]; u[6] = camPos[2];
     u[8] = camRight[0]; u[9] = camRight[1]; u[10] = camRight[2];
     u[12] = camUp[0]; u[13] = camUp[1]; u[14] = camUp[2];
