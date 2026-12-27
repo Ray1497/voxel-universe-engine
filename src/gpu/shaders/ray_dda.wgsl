@@ -13,6 +13,8 @@ struct Uniforms {
   worldSize  : vec3f, // 256.0, 128.0, 256.0
   pad5       : f32,
   blast      : vec4f, // xyz = 爆炸位置, w = 火光強度
+  debrisMin  : vec4f, // xyz = 所有碎塊外包圍盒最小角
+  debrisMax  : vec4f, // xyz = 所有碎塊外包圍盒最大角
 };
 
 struct Debris {
@@ -313,12 +315,22 @@ fn traceDebris(ro : vec3f, rd : vec3f, currentBestDist : f32) -> Hit {
   best.isDebris = false;
   best.edgeDist = 0.5;
 
+  let count = min(i32(u.debrisCount), i32(arrayLength(&debris)));
+  if (count <= 0 || u.debrisMax.x < u.debrisMin.x) {
+    return best;
+  }
+
   // 將除法提到迴圈外，避免每個碎塊重複算 1.0 / rd
   let safeSign = select(vec3f(1.0), vec3f(-1.0), rd < vec3f(0.0));
   let safeRd = select(rd, safeSign * 1e-6, abs(rd) < vec3f(1e-6));
   let invD = 1.0 / safeRd;
 
-  let count = min(i32(u.debrisCount), i32(arrayLength(&debris)));
+  // 先測整個碎塊群的外包圍盒：沒對準碎塊區或被地形擋住的像素直接跳過迴圈
+  let groupHit = intersectBoxFast(ro, invD, u.debrisMin.xyz, u.debrisMax.xyz);
+  if (groupHit.y < max(groupHit.x, 0.0) || groupHit.x >= currentBestDist) {
+    return best;
+  }
+
   for (var i = 0; i < count; i++) {
     let d = debris[i];
     let r = d.posSize.w;
